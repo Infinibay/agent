@@ -11,7 +11,7 @@ use infiniservice::hyperbus::{
     EXEC_OP_SCRIPT_COMPLETE, HBUS_CHAN_CONTROL, HBUS_CHAN_INTROSPECTION, HBUS_CHAN_SYS_EXEC,
     HBUS_DEFAULT_VSOCK_PORT, HBUS_FLAG_NONE, HBUS_FLAG_RESPONSE, HBUS_HEADER_BYTES,
     HBUS_MAX_PAYLOAD_BYTES, HBUS_MAGIC, HBUS_VERSION, HBusRpcFrame, HBusRpcHeader,
-    INTRO_OP_TELEMETRY_FULL,
+    INTRO_OP_TELEMETRY_FULL, INTRO_OP_TELEMETRY_REQ,
 };
 use serde_json::Value;
 use std::fs;
@@ -220,14 +220,26 @@ fn hbus_frame_to_ndjson(frame: &HBusRpcFrame) -> Option<String> {
     let payload_str = std::str::from_utf8(&frame.payload).ok()?;
 
     if ch == HBUS_CHAN_INTROSPECTION && op == INTRO_OP_TELEMETRY_FULL {
-        // Wrap SystemInfo (`{ timestamp, metrics: { cpu, memory, disk, network, ... } }`)
-        // into the `MetricsMessage` (`{ type: "metrics", timestamp, data: { system: ... } }`)
+        // Wrap SystemInfo (`{ timestamp: u64, metrics: { cpu, memory, disk, network, ... } }`)
+        // into the `MetricsMessage` (`{ type: "metrics", timestamp: ISO8601, data: { system: ... } }`)
         // expected by `MessageRouter` / `MetricsHandler`.
         let parsed: Value = serde_json::from_str(payload_str).ok()?;
-        let ts = parsed
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .unwrap_or("2026-01-01T00:00:00Z");
+        let ts = match parsed.get("timestamp") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(Value::Number(n)) => {
+                if let Some(secs) = n.as_i64() {
+                    let dt = if secs > 1_000_000_000_000 {
+                        chrono::DateTime::from_timestamp_millis(secs)
+                    } else {
+                        chrono::DateTime::from_timestamp(secs, 0)
+                    };
+                    dt.unwrap_or_else(chrono::Utc::now).to_rfc3339()
+                } else {
+                    chrono::Utc::now().to_rfc3339()
+                }
+            }
+            _ => chrono::Utc::now().to_rfc3339(),
+        };
         let system = parsed
             .get("metrics")
             .cloned()
@@ -243,6 +255,10 @@ fn hbus_frame_to_ndjson(frame: &HBusRpcFrame) -> Option<String> {
     }
 
     if ch == HBUS_CHAN_CONTROL && op == CTRL_OP_HEARTBEAT {
+        // Only forward guest-initiated heartbeats (not response echoes) to backend
+        if (frame.header.flags & HBUS_FLAG_RESPONSE) != 0 {
+            return None;
+        }
         let parsed: Value = serde_json::from_str(payload_str).unwrap_or(Value::Null);
         let seq = parsed
             .get("sequence_number")
@@ -262,17 +278,57 @@ fn hbus_frame_to_ndjson(frame: &HBusRpcFrame) -> Option<String> {
     None
 }
 
-fn ndjson_to_hbus_frame(line: &str, req_id: u64, epoch: u64) -> HBusRpcFrame {
+fn ndjson_to_hbus_frame(line: &str, req_id: u64, epoch: u64) -> Option<HBusRpcFrame> {
     let parsed: Value = serde_json::from_str(line).unwrap_or(Value::Null);
-    let msg_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let (ch, op) = match msg_type {
+    let outer_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Unwrap HMAC signed envelopes (`{ type: "signed", v, ts, nonce, payload: "<json>", sig }`)
+    // sent by `VirtioSocketWatcherService.sendMessage()` so `infiniservice` receives the inner
+    // `IncomingMessage` directly over the hypervisor-isolated AF_VSOCK channel.
+    let (effective_line, msg_type): (String, String) = if outer_type == "signed" {
+        if let Some(inner_str) = parsed.get("payload").and_then(|v| v.as_str()) {
+            let inner_val: Value = serde_json::from_str(inner_str).unwrap_or(Value::Null);
+            let inner_type = inner_val
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (inner_str.to_string(), inner_type)
+        } else {
+            (line.to_string(), outer_type.to_string())
+        }
+    } else {
+        (line.to_string(), outer_type.to_string())
+    };
+
+    // Heartbeat acks are already sent directly to the guest upon receiving CTRL_OP_HEARTBEAT.
+    if msg_type == "keep_alive_response" {
+        return None;
+    }
+
+    let (ch, op) = match msg_type.as_str() {
         "keep_alive_request" | "keep_alive" => (HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT),
         "pending_scripts" | "pending_scripts_response" => {
             (HBUS_CHAN_SYS_EXEC, EXEC_OP_PENDING_SCRIPTS)
         }
+        "metrics" => (HBUS_CHAN_INTROSPECTION, INTRO_OP_TELEMETRY_REQ),
         _ => (HBUS_CHAN_SYS_EXEC, EXEC_OP_SAFE_CMD),
     };
-    HBusRpcFrame::new(ch, op, req_id, epoch, line.as_bytes().to_vec(), HBUS_FLAG_NONE)
+    eprintln!(
+        "[hyperbus-bridge] TX ch={} op={} type='{}' len={}",
+        ch,
+        op,
+        msg_type,
+        effective_line.len()
+    );
+    Some(HBusRpcFrame::new(
+        ch,
+        op,
+        req_id,
+        epoch,
+        effective_line.into_bytes(),
+        HBUS_FLAG_NONE,
+    ))
 }
 
 fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf) {
@@ -387,9 +443,10 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
                             read_buf.drain(..=pos);
                             if !line.is_empty() {
                                 let rid = next_req.fetch_add(1, Ordering::Relaxed);
-                                let frame = ndjson_to_hbus_frame(&line, rid, session_epoch);
-                                if write_hbus_frame(vsock_for_writer, &frame).is_err() {
-                                    return;
+                                if let Some(frame) = ndjson_to_hbus_frame(&line, rid, session_epoch) {
+                                    if write_hbus_frame(vsock_for_writer, &frame).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
