@@ -1,23 +1,24 @@
-//! Infiniservice - Multiplatform background service for VM data collection and command execution
-//! 
-//! This service runs in the background on Windows and Linux VMs to:
-//! - Collect system information and metrics
-//! - Communicate with the host via virtio-serial
-//! - Execute safe and unsafe commands from the host
+//! InfiniService — Multiplatform Guest Agent for Infinibay over Hyperion **HyperBus (`HBus` v1.0)**
+//!
+//! Runs inside Linux and Windows VMs to:
+//! - Publish live system & PSI telemetry via Plane 1 (4 KiB seqlock TelemetryPage, 0 VM-exits)
+//! - Communicate with the host over Plane 2 (SPSC lock-free binary RPC rings, 32 B header,
+//!   single-fetch anti-TOCTOU) with automatic fallback to binary `AF_VSOCK` port `4859`
+//! - Transfer bulk clipboard/DnD/file payloads zero-copy via Plane 3 (Slab Arena + CRC32C)
+//! - Handle binary channels: `CONTROL`, `SECRET_BROKER`, `CAP_MOUNT`, `CLIPBOARD`,
+//!   `COMPUTER_USE`, `SYS_EXEC`, `PORT_HINT`, and `INTROSPECTION` (PSI, sub-second quiesce, windows).
 
 pub mod auth;
-pub mod config;
 pub mod collector;
-pub mod communication;
-pub mod service;
-pub mod os_detection;
 pub mod commands;
+pub mod communication;
+pub mod config;
+pub mod hyperbus;
+pub mod os_detection;
+pub mod service;
 
-#[cfg(target_os = "windows")]
-pub mod windows_com;
-
+pub use commands::{CommandResponse, IncomingMessage};
+pub use communication::{ErrorMessage, HandshakeMessage, HyperBusCommunicator, KeepAliveMessage};
 pub use config::Config;
-pub use service::InfiniService;
 pub use os_detection::{OsInfo, OsType};
-pub use commands::{IncomingMessage, CommandResponse};
-pub use communication::{HandshakeMessage, ErrorMessage, KeepAliveMessage};
+pub use service::InfiniService;

@@ -3,7 +3,7 @@ name = "infiniservice"
 version = "0.4.2"
 edition = "2021"
 authors = ["Infinibay Team"]
-description = "Multiplatform background service for VM data collection and communication via virtio-serial"
+description = "Multiplatform background guest agent for Infinibay over Hyperion HyperBus (HBus v1.0)"
 license = "MIT"
 
 [[bin]]
@@ -66,9 +66,6 @@ hostname = "0.3"
 # Command execution
 subprocess = "0.2"
 
-# HTTP client for update checking
-reqwest = { version = "0.11", features = ["json"] }
-
 # Regular expressions for version parsing
 regex = "1.0"
 
@@ -102,9 +99,6 @@ windows = { version = "0.58", features = [
     "Win32_System_UpdateAgent",
     "Win32_System_Variant"
 ] }
-
-# Serial port communication for Windows VirtIO
-serialport = "4.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Process and system metrics for Linux
