@@ -453,6 +453,252 @@ impl Drop for VsockListener {
 }
 
 // ============================================================================
+// Raw Windows `AF_VSOCK` (`viosock.sys`) Stream via Winsock2 FFI (port 4859)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+mod win_vsock {
+    use anyhow::{anyhow, Result};
+    use std::sync::Once;
+
+    const AF_VSOCK_DEFAULT: i32 = 40;
+    const SOCK_STREAM: i32 = 1;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
+    const INVALID_SOCKET: usize = usize::MAX;
+    const SOCKET_ERROR: i32 = -1;
+    const WSAETIMEDOUT: i32 = 10060;
+    const WSAEWOULDBLOCK: i32 = 10035;
+    // Canonical virtio-win viosock.sys IOCTL_GET_AF (`vio_sockets.h`).
+    const IOCTL_GET_AF: u32 = 0x0801_300C;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct WsaData {
+        data: [u8; 512],
+    }
+
+    #[repr(C)]
+    struct SockAddrVm {
+        svm_family: u16,
+        svm_reserved1: u16,
+        svm_port: u32,
+        svm_cid: u32,
+    }
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
+        fn socket(af: i32, ty: i32, protocol: i32) -> usize;
+        fn connect(s: usize, name: *const SockAddrVm, namelen: i32) -> i32;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+        fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileA(
+            lp_file_name: *const u8,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut std::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut std::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    fn query_viosock_af() -> Option<i32> {
+        let dev_path = b"\\\\.\\Viosock\0";
+        // SAFETY: Standard Win32 `CreateFileA` + `DeviceIoControl(IOCTL_GET_AF)` on `\\.\Viosock`.
+        unsafe {
+            let h = CreateFileA(
+                dev_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                0,
+            );
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return None;
+            }
+            let mut af: u32 = 0;
+            let mut bytes_ret: u32 = 0;
+            let ok = DeviceIoControl(
+                h,
+                IOCTL_GET_AF,
+                std::ptr::null_mut(),
+                0,
+                (&mut af as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+                &mut bytes_ret,
+                std::ptr::null_mut(),
+            );
+            let _ = CloseHandle(h);
+            if ok != 0 && bytes_ret as usize >= std::mem::size_of::<u32>() && af > 0 {
+                Some(af as i32)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn ensure_winsock_init() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let mut wsa = WsaData { data: [0u8; 512] };
+            // SAFETY: Standard Winsock 2.2 process initialization.
+            unsafe {
+                let _ = WSAStartup(0x0202, &mut wsa);
+            }
+        });
+    }
+
+    pub struct WinVsockStream {
+        sock: usize,
+    }
+
+    impl WinVsockStream {
+        pub fn connect(cid: u32, port: u32, read_timeout_ms: u64) -> Result<Self> {
+            ensure_winsock_init();
+            let af = std::env::var("INFINISERVICE_VSOCK_AF")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .or_else(query_viosock_af)
+                .unwrap_or(AF_VSOCK_DEFAULT);
+
+            // SAFETY: Standard Winsock2 `socket` + `connect` over `viosock.sys` `AF_VSOCK`.
+            unsafe {
+                let s = socket(af, SOCK_STREAM, 0);
+                if s == INVALID_SOCKET {
+                    let code = WSAGetLastError();
+                    return Err(anyhow!(
+                        "Win32 viosock socket(af={}) failed (WSA error {})",
+                        af,
+                        code
+                    ));
+                }
+                let addr = SockAddrVm {
+                    svm_family: af as u16,
+                    svm_reserved1: 0,
+                    svm_port: port,
+                    svm_cid: cid,
+                };
+                if connect(s, &addr, std::mem::size_of::<SockAddrVm>() as i32) == SOCKET_ERROR {
+                    let code = WSAGetLastError();
+                    let _ = closesocket(s);
+                    return Err(anyhow!(
+                        "Win32 viosock connect(af={}, cid={}, port={}) failed (WSA error {})",
+                        af,
+                        cid,
+                        port,
+                        code
+                    ));
+                }
+                let rcv_ms: u32 = read_timeout_ms.clamp(1, u32::MAX as u64) as u32;
+                let snd_ms: u32 = 10_000;
+                let _ = setsockopt(
+                    s,
+                    SOL_SOCKET,
+                    SO_RCVTIMEO,
+                    (&rcv_ms as *const u32).cast(),
+                    std::mem::size_of::<u32>() as i32,
+                );
+                let _ = setsockopt(
+                    s,
+                    SOL_SOCKET,
+                    SO_SNDTIMEO,
+                    (&snd_ms as *const u32).cast(),
+                    std::mem::size_of::<u32>() as i32,
+                );
+                Ok(Self { sock: s })
+            }
+        }
+
+        pub fn write_all_bytes(&mut self, mut buf: &[u8]) -> Result<()> {
+            while !buf.is_empty() {
+                let cap = buf.len().min(i32::MAX as usize) as i32;
+                // SAFETY: `self.sock` is an open Winsock2 socket and `buf` is valid for `cap` bytes.
+                let n = unsafe { send(self.sock, buf.as_ptr(), cap, 0) };
+                if n < 0 {
+                    let code = unsafe { WSAGetLastError() };
+                    return Err(anyhow!("Win32 viosock send failed (WSA error {})", code));
+                }
+                if n == 0 {
+                    return Err(anyhow!("Win32 viosock peer closed during send"));
+                }
+                buf = &buf[n as usize..];
+            }
+            Ok(())
+        }
+
+        pub fn read_exact_or_timeout(&mut self, buf: &mut [u8]) -> Result<bool> {
+            let mut offset = 0usize;
+            while offset < buf.len() {
+                let cap = (buf.len() - offset).min(i32::MAX as usize) as i32;
+                // SAFETY: `self.sock` is open and `buf[offset..]` has `cap` writable bytes.
+                let n = unsafe { recv(self.sock, buf[offset..].as_mut_ptr(), cap, 0) };
+                if n < 0 {
+                    let code = unsafe { WSAGetLastError() };
+                    if code == WSAETIMEDOUT || code == WSAEWOULDBLOCK {
+                        if offset == 0 {
+                            return Ok(false);
+                        }
+                        return Err(anyhow!(
+                            "Win32 viosock timed out mid-frame ({}/{})",
+                            offset,
+                            buf.len()
+                        ));
+                    }
+                    return Err(anyhow!("Win32 viosock recv failed (WSA error {})", code));
+                }
+                if n == 0 {
+                    return Err(anyhow!("Win32 viosock peer closed connection"));
+                }
+                offset += n as usize;
+            }
+            Ok(true)
+        }
+    }
+
+    impl Drop for WinVsockStream {
+        fn drop(&mut self) {
+            if self.sock != INVALID_SOCKET {
+                // SAFETY: `self.sock` is owned exclusively by this struct.
+                unsafe {
+                    let _ = closesocket(self.sock);
+                }
+                self.sock = INVALID_SOCKET;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win_vsock::WinVsockStream;
+
+// ============================================================================
 // Unified HyperBus Transport Backend (Mode 1 SHM + Mode 2 AF_VSOCK / Stream)
 // ============================================================================
 
@@ -460,6 +706,8 @@ impl Drop for VsockListener {
 pub enum BinaryStream {
     #[cfg(target_os = "linux")]
     Vsock(VsockStream),
+    #[cfg(target_os = "windows")]
+    WinVsock(WinVsockStream),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
@@ -470,6 +718,11 @@ impl BinaryStream {
         match self {
             #[cfg(target_os = "linux")]
             BinaryStream::Vsock(s) => {
+                s.write_all_bytes(&wire)?;
+                Ok(wire.len())
+            }
+            #[cfg(target_os = "windows")]
+            BinaryStream::WinVsock(s) => {
                 s.write_all_bytes(&wire)?;
                 Ok(wire.len())
             }
@@ -492,6 +745,8 @@ impl BinaryStream {
         let got_hdr = match self {
             #[cfg(target_os = "linux")]
             BinaryStream::Vsock(s) => s.read_exact_or_timeout(&mut hdr_buf)?,
+            #[cfg(target_os = "windows")]
+            BinaryStream::WinVsock(s) => s.read_exact_or_timeout(&mut hdr_buf)?,
             #[cfg(unix)]
             BinaryStream::Unix(s) => read_exact_unix_or_timeout(s, &mut hdr_buf)?,
         };
@@ -517,6 +772,8 @@ impl BinaryStream {
             let got_pay = match self {
                 #[cfg(target_os = "linux")]
                 BinaryStream::Vsock(s) => s.read_exact_or_timeout(&mut payload)?,
+                #[cfg(target_os = "windows")]
+                BinaryStream::WinVsock(s) => s.read_exact_or_timeout(&mut payload)?,
                 #[cfg(unix)]
                 BinaryStream::Unix(s) => read_exact_unix_or_timeout(s, &mut payload)?,
             };
@@ -669,10 +926,30 @@ impl HyperBusTransport {
             })
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            let vsock =
+                WinVsockStream::connect(cfg.vsock_cid, cfg.vsock_port, cfg.read_timeout_ms)?;
+            info!(
+                "HyperBus Mode 2 (Windows viosock AF_VSOCK) connected to cid={}, port={} (epoch={})",
+                cfg.vsock_cid, cfg.vsock_port, cfg.initial_session_epoch
+            );
+            Ok(Self {
+                mode: TransportMode::VsockFallback,
+                fallback_reason: "win32_viosock".to_string(),
+                session_epoch: cfg.initial_session_epoch,
+                granted_caps: cfg.granted_caps,
+                credits: cfg.initial_credits,
+                next_req_id: AtomicU64::new(1),
+                backend: TransportBackend::Stream(BinaryStream::WinVsock(vsock)),
+                fallback_telemetry: TelemetryPage::new(cfg.initial_session_epoch),
+            })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Err(anyhow!(
-                "HyperBus auto-connect requires Linux PCIe/AF_VSOCK or Windows infinbay_bus.sys (not available in this build)"
+                "HyperBus auto-connect requires Linux PCIe/AF_VSOCK or Windows viosock"
             ))
         }
     }

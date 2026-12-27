@@ -373,6 +373,34 @@ impl HyperBusCommunicator {
         Ok(seq)
     }
 
+    /// Publish a top-level window geometry snapshot on `HBUS_CHAN_INTROSPECTION / INTRO_OP_WINDOW_GEOMETRY`
+    /// so the host can apply server-side privacy blur to application windows while keeping the
+    /// desktop background and taskbar crisp.
+    pub fn publish_window_geometry(&mut self, snapshot: &WindowGeometrySnapshot) -> Result<u64> {
+        let epoch = self.session_epoch();
+        let req_id = self
+            .transport
+            .as_ref()
+            .ok_or_else(|| anyhow!("HyperBus not connected"))?
+            .next_req_id();
+        let payload = serde_json::to_vec(snapshot)?;
+        if payload.len() > HBUS_MAX_PAYLOAD_BYTES as usize {
+            return Err(anyhow!(
+                "window geometry payload exceeds HBUS_MAX_PAYLOAD_BYTES ({})",
+                payload.len()
+            ));
+        }
+        let frame = HBusRpcFrame::new(
+            HBUS_CHAN_INTROSPECTION,
+            INTRO_OP_WINDOW_GEOMETRY,
+            req_id,
+            epoch,
+            payload,
+            HBUS_FLAG_NONE,
+        );
+        self.send_frame(&frame)
+    }
+
     pub fn send_frame(&mut self, frame: &HBusRpcFrame) -> Result<u64> {
         let t = self
             .transport
@@ -391,7 +419,57 @@ impl HyperBusCommunicator {
 
     pub fn send_command_response(&mut self, req_id: u64, resp: &CommandResponse) -> Result<u64> {
         let epoch = self.session_epoch();
-        let payload = serde_json::to_vec(resp)?;
+        // SHM Plane 2 slots are capped at HBUS_MAX_PAYLOAD_BYTES (64 KiB);
+        // AF_VSOCK streams accept up to 4 MiB (matching hyperbus-bridge & MessageRouter).
+        let max_payload: usize = match self.transport_mode() {
+            Some(TransportMode::PcieShm) => HBUS_MAX_PAYLOAD_BYTES as usize,
+            _ => 4 * 1024 * 1024,
+        };
+        let mut payload = serde_json::to_vec(resp)?;
+        if payload.len() > max_payload {
+            let mut bounded = resp.clone();
+            // Reserve headroom for JSON metadata + truncation notice
+            let budget = max_payload.saturating_sub(2048);
+            let stderr_budget = (budget / 5).min(bounded.stderr.len());
+            let stdout_budget = budget.saturating_sub(stderr_budget);
+            if bounded.stdout.len() > stdout_budget {
+                let omitted = bounded.stdout.len() - stdout_budget;
+                let mut cut = stdout_budget;
+                while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                bounded.stdout.truncate(cut);
+                bounded.stdout.push_str(&format!(
+                    "\n... [output truncated: {} bytes omitted to fit transport limit]",
+                    omitted
+                ));
+            }
+            if bounded.stderr.len() > stderr_budget {
+                let omitted = bounded.stderr.len() - stderr_budget;
+                let mut cut = stderr_budget;
+                while cut > 0 && !bounded.stderr.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                bounded.stderr.truncate(cut);
+                bounded.stderr.push_str(&format!(
+                    "\n... [stderr truncated: {} bytes omitted]",
+                    omitted
+                ));
+            }
+            payload = serde_json::to_vec(&bounded)?;
+            // If JSON escaping still pushed it over max_payload, halve stdout until it fits
+            while payload.len() > max_payload && bounded.stdout.len() > 256 {
+                let mut cut = bounded.stdout.len() / 2;
+                while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                bounded.stdout.truncate(cut);
+                bounded
+                    .stdout
+                    .push_str("\n... [output truncated to fit transport limit]");
+                payload = serde_json::to_vec(&bounded)?;
+            }
+        }
         let flags = if resp.success {
             HBUS_FLAG_RESPONSE
         } else {

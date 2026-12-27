@@ -692,13 +692,25 @@ impl OsInfo {
         
         match self.os_type {
             OsType::Windows => {
+                // Force UTF-8 output in Windows PowerShell so accented/international text
+                // (e.g. Spanish errors/cmdlets) is never mangled by OEM/ANSI codepages.
+                // Wrapped in try/catch so Session 0 / non-console handles never fail,
+                // and placed strictly before the user's command so $LASTEXITCODE and
+                // errors from the user command remain untouched.
+                const PS_UTF8_PREFIX: &str = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false);";
                 match shell {
-                    "powershell" | "pwsh" => ("powershell", vec!["-Command"]),
+                    "powershell" | "pwsh" => (
+                        "powershell",
+                        vec!["-NoProfile", "-NonInteractive", "-Command", PS_UTF8_PREFIX],
+                    ),
                     "cmd" => ("cmd", vec!["/C"]),
                     _ => {
                         // Use default shell
                         match self.default_shell {
-                            ShellType::PowerShell => ("powershell", vec!["-Command"]),
+                            ShellType::PowerShell => (
+                                "powershell",
+                                vec!["-NoProfile", "-NonInteractive", "-Command", PS_UTF8_PREFIX],
+                            ),
                             _ => ("cmd", vec!["/C"]),
                         }
                     }
@@ -791,6 +803,26 @@ mod tests {
         // Test without shell hint (uses default)
         let (cmd, _args) = info.get_shell_command(None);
         assert!(!cmd.is_empty());
+
+        // Test Windows PowerShell UTF-8 encoding prefix
+        let win_info = OsInfo {
+            os_type: OsType::Windows,
+            version: "10.0.22631".to_string(),
+            kernel_version: None,
+            architecture: "x86_64".to_string(),
+            hostname: "win-test".to_string(),
+            linux_distro: None,
+            windows_edition: Some("Windows 11".to_string()),
+            available_package_managers: vec![],
+            default_shell: ShellType::PowerShell,
+        };
+        let (ps_cmd, ps_args) = win_info.get_shell_command(Some("powershell"));
+        assert_eq!(ps_cmd, "powershell");
+        assert_eq!(ps_args[0], "-NoProfile");
+        assert_eq!(ps_args[1], "-NonInteractive");
+        assert_eq!(ps_args[2], "-Command");
+        assert!(ps_args[3].contains("[Console]::OutputEncoding"));
+        assert!(ps_args[3].contains("$OutputEncoding"));
     }
     
     #[test]

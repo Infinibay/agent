@@ -10,10 +10,11 @@ use infiniservice::hyperbus::{
     CTRL_OP_HEARTBEAT, CTRL_OP_HELLO, EXEC_OP_PENDING_SCRIPTS, EXEC_OP_SAFE_CMD,
     EXEC_OP_SCRIPT_COMPLETE, HBUS_CHAN_CONTROL, HBUS_CHAN_INTROSPECTION, HBUS_CHAN_SYS_EXEC,
     HBUS_DEFAULT_VSOCK_PORT, HBUS_FLAG_NONE, HBUS_FLAG_RESPONSE, HBUS_HEADER_BYTES,
-    HBUS_MAX_PAYLOAD_BYTES, HBUS_MAGIC, HBUS_VERSION, HBusRpcFrame, HBusRpcHeader,
-    INTRO_OP_TELEMETRY_FULL, INTRO_OP_TELEMETRY_REQ,
+    HBUS_MAGIC, HBUS_VERSION, HBusRpcFrame, HBusRpcHeader,
+    INTRO_OP_TELEMETRY_FULL, INTRO_OP_TELEMETRY_REQ, INTRO_OP_WINDOW_GEOMETRY,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -22,10 +23,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AF_VSOCK: libc::c_int = 40;
 const VMADDR_CID_ANY: u32 = 0xFFFF_FFFF;
+/// AF_VSOCK stream payload bound (4 MiB, aligned with backend MessageRouter MAX_MESSAGE_BYTES).
+/// Unlike Plane 2 PCIe SHM SPSC ring slots (64 KiB), AF_VSOCK streams carry full command
+/// outputs (e.g. `dir C:\Windows\system32`, Windows Event Logs, package inventories).
+const HBUS_VSOCK_MAX_PAYLOAD_BYTES: u32 = 4 * 1024 * 1024;
 
 #[repr(C)]
 struct SockAddrVm {
@@ -167,10 +172,13 @@ fn read_hbus_frame(fd: libc::c_int) -> io::Result<HBusRpcFrame> {
             format!("invalid HBus magic/version: 0x{:08x}/0x{:04x}", hdr.magic, hdr.version),
         ));
     }
-    if hdr.payload_len > HBUS_MAX_PAYLOAD_BYTES {
+    if hdr.payload_len > HBUS_VSOCK_MAX_PAYLOAD_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("HBus payload too large: {}", hdr.payload_len),
+            format!(
+                "HBus vsock payload too large: {} (max {})",
+                hdr.payload_len, HBUS_VSOCK_MAX_PAYLOAD_BYTES
+            ),
         ));
     }
     let mut payload = vec![0u8; hdr.payload_len as usize];
@@ -180,14 +188,74 @@ fn read_hbus_frame(fd: libc::c_int) -> io::Result<HBusRpcFrame> {
     Ok(HBusRpcFrame { header: hdr, payload })
 }
 
+fn write_nonblocking_all(stream: &mut UnixStream, buf: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while written < buf.len() {
+        match stream.write(&buf[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "unix stream write 0",
+                ));
+            }
+            Ok(n) => {
+                written += n;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "unix stream write timed out on WouldBlock",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_hbus_frame(fd: libc::c_int, frame: &HBusRpcFrame) -> io::Result<()> {
     let wire = frame.encode_wire();
     write_all_fd(fd, &wire)
 }
 
-/// Resolve a guest `vm_id` (full UUID or hostname like `ubuntu-05d8a580c9f8`) to the
-/// target `<vmId>.socket` path inside `socket_dir`.
-fn resolve_socket_path(socket_dir: &Path, guest_vm_id: &str) -> PathBuf {
+/// Resolve a guest `vm_id` (or kernel-verified `AF_VSOCK` `peer_cid` via Hyperion spec
+/// JSONs under `/var/lib/infinibay/pids/*.spec.json`) to the target `<vmId>.socket` path
+/// inside `socket_dir`.
+fn resolve_socket_path(socket_dir: &Path, guest_vm_id: &str, peer_cid: u32) -> PathBuf {
+    // 1. Prefer hypervisor-verified CID -> vmId lookup from Hyperion spec files so guests
+    //    without `INFINIBAY_VM_ID` set (e.g. fresh Windows VMs) bind to the exact canonical UUID.
+    for pid_dir in ["/var/lib/infinibay/pids", "/opt/infinibay/pids"] {
+        if let Ok(entries) = fs::read_dir(pid_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(text) = fs::read_to_string(&path) {
+                    if let Ok(spec) = serde_json::from_str::<Value>(&text) {
+                        let cid_match = spec
+                            .get("vsock")
+                            .and_then(|v| v.get("cid"))
+                            .and_then(|c| c.as_u64())
+                            == Some(peer_cid as u64);
+                        if cid_match {
+                            if let Some(vm_id) = spec.get("vmId").and_then(|v| v.as_str()) {
+                                if !vm_id.is_empty() {
+                                    return socket_dir.join(format!("{}.socket", vm_id));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let direct = socket_dir.join(format!("{}.socket", guest_vm_id));
     if direct.exists() {
         return direct;
@@ -254,6 +322,16 @@ fn hbus_frame_to_ndjson(frame: &HBusRpcFrame) -> Option<String> {
         return Some(format!("{}\n", wrapped));
     }
 
+    if ch == HBUS_CHAN_INTROSPECTION && op == INTRO_OP_WINDOW_GEOMETRY {
+        let parsed: Value = serde_json::from_str(payload_str).ok()?;
+        let wrapped = serde_json::json!({
+            "type": "window_geometry",
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "data": parsed,
+        });
+        return Some(format!("{}\n", wrapped));
+    }
+
     if ch == HBUS_CHAN_CONTROL && op == CTRL_OP_HEARTBEAT {
         // Only forward guest-initiated heartbeats (not response echoes) to backend
         if (frame.header.flags & HBUS_FLAG_RESPONSE) != 0 {
@@ -312,6 +390,7 @@ fn ndjson_to_hbus_frame(line: &str, req_id: u64, epoch: u64) -> Option<HBusRpcFr
             (HBUS_CHAN_SYS_EXEC, EXEC_OP_PENDING_SCRIPTS)
         }
         "metrics" => (HBUS_CHAN_INTROSPECTION, INTRO_OP_TELEMETRY_REQ),
+        "window_geometry_request" => (HBUS_CHAN_INTROSPECTION, INTRO_OP_WINDOW_GEOMETRY),
         _ => (HBUS_CHAN_SYS_EXEC, EXEC_OP_SAFE_CMD),
     };
     eprintln!(
@@ -362,7 +441,7 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
     );
     let _ = write_hbus_frame(raw_vsock, &ack);
 
-    let sock_path = resolve_socket_path(&socket_dir, &guest_vm_id);
+    let sock_path = resolve_socket_path(&socket_dir, &guest_vm_id, peer_cid);
     eprintln!(
         "[hyperbus-bridge] CID={} vm_id='{}' -> bridging on Unix socket {}",
         peer_cid,
@@ -386,43 +465,77 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
     let _ = listener.set_nonblocking(true);
 
     let next_req = Arc::new(AtomicU64::new(100));
-    let mut backend_client: Option<UnixStream> = None;
 
-    // Poll for backend connection and relay bidirectionally
-    // Spawn reader thread for backend -> guest whenever a backend client connects
-    let (tx_to_backend, rx_from_guest) = std::sync::mpsc::channel::<String>();
+    // Poll for backend/operator Unix socket connections and relay bidirectionally.
+    // Supports multiple concurrent host-side clients (e.g. VirtioSocketWatcherService +
+    // host ops CLI) with exact `req_id` response routing so CLI commands never interfere
+    // with or disconnect the backend.
+    let (tx_to_backend, rx_from_guest) = std::sync::mpsc::channel::<(u64, String)>();
     let vsock_for_writer = raw_vsock;
 
+    struct HostClient {
+        id: usize,
+        stream: UnixStream,
+        read_buf: String,
+    }
+
     let unix_thread = thread::spawn(move || {
-        let mut read_buf = String::new();
+        let mut clients: Vec<HostClient> = Vec::new();
+        let mut next_client_id: usize = 1;
+        let mut pending_owners: HashMap<u64, usize> = HashMap::new();
         let mut tmp = [0u8; 8192];
         loop {
-            // Accept new backend connection if none active
-            if backend_client.is_none() {
-                if let Ok((stream, _)) = listener.accept() {
-                    let _ = stream.set_nonblocking(true);
-                    eprintln!(
-                        "[hyperbus-bridge] Backend connected to {}",
-                        sock_path.display()
-                    );
-                    backend_client = Some(stream);
-                }
+            // Accept any new host-side Unix socket clients
+            while let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(true);
+                let cid = next_client_id;
+                next_client_id += 1;
+                eprintln!(
+                    "[hyperbus-bridge] Host client #{} connected to {}",
+                    cid,
+                    sock_path.display()
+                );
+                clients.push(HostClient {
+                    id: cid,
+                    stream,
+                    read_buf: String::new(),
+                });
             }
 
-            // Flush any queued guest->backend NDJSON messages; exit cleanly when guest disconnects
+            let mut did_work = false;
+
+            // Flush any queued guest->host NDJSON messages; exit cleanly when guest disconnects
             loop {
                 match rx_from_guest.try_recv() {
-                    Ok(line) => {
-                        if let Some(ref mut client) = backend_client {
-                            if client.write_all(line.as_bytes()).is_err() {
-                                backend_client = None;
+                    Ok((resp_req_id, line)) => {
+                        did_work = true;
+                        let target_client = pending_owners.remove(&resp_req_id);
+                        let mut dead_ids: Vec<usize> = Vec::new();
+                        for c in &mut clients {
+                            if let Some(owner) = target_client {
+                                if c.id != owner {
+                                    continue;
+                                }
                             }
+                            if let Err(e) = write_nonblocking_all(&mut c.stream, line.as_bytes()) {
+                                eprintln!(
+                                    "[hyperbus-bridge] Host client #{} Unix write failed ({} bytes): {}",
+                                    c.id,
+                                    line.len(),
+                                    e
+                                );
+                                dead_ids.push(c.id);
+                            }
+                        }
+                        if !dead_ids.is_empty() {
+                            clients.retain(|c| !dead_ids.contains(&c.id));
+                            pending_owners.retain(|_, owner| !dead_ids.contains(owner));
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         eprintln!(
-                            "[hyperbus-bridge] Closing backend Unix client for {}",
+                            "[hyperbus-bridge] Closing host Unix clients for {}",
                             sock_path.display()
                         );
                         return;
@@ -430,20 +543,26 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
                 }
             }
 
-            // Read any backend->guest NDJSON commands
-            if let Some(ref mut client) = backend_client {
-                match client.read(&mut tmp) {
+            // Read any host->guest NDJSON commands across all connected clients
+            let mut dead_ids: Vec<usize> = Vec::new();
+            for c in &mut clients {
+                match c.stream.read(&mut tmp) {
                     Ok(0) => {
-                        backend_client = None;
+                        dead_ids.push(c.id);
                     }
                     Ok(n) => {
-                        read_buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
-                        while let Some(pos) = read_buf.find('\n') {
-                            let line = read_buf[..pos].trim().to_string();
-                            read_buf.drain(..=pos);
+                        did_work = true;
+                        c.read_buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                        while let Some(pos) = c.read_buf.find('\n') {
+                            let line = c.read_buf[..pos].trim().to_string();
+                            c.read_buf.drain(..=pos);
                             if !line.is_empty() {
                                 let rid = next_req.fetch_add(1, Ordering::Relaxed);
                                 if let Some(frame) = ndjson_to_hbus_frame(&line, rid, session_epoch) {
+                                    if pending_owners.len() > 2048 {
+                                        pending_owners.clear();
+                                    }
+                                    pending_owners.insert(rid, c.id);
                                     if write_hbus_frame(vsock_for_writer, &frame).is_err() {
                                         return;
                                     }
@@ -453,12 +572,18 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => {
-                        backend_client = None;
+                        dead_ids.push(c.id);
                     }
                 }
             }
+            if !dead_ids.is_empty() {
+                clients.retain(|c| !dead_ids.contains(&c.id));
+                pending_owners.retain(|_, owner| !dead_ids.contains(owner));
+            }
 
-            thread::sleep(Duration::from_millis(10));
+            if !did_work {
+                thread::sleep(Duration::from_millis(2));
+            }
         }
     });
 
@@ -489,7 +614,7 @@ fn handle_guest_connection(vsock_fd: OwnedFd, peer_cid: u32, socket_dir: PathBuf
                     let _ = write_hbus_frame(raw_vsock, &ack);
                 }
                 if let Some(ndjson) = hbus_frame_to_ndjson(&frame) {
-                    if tx_to_backend.send(ndjson).is_err() {
+                    if tx_to_backend.send((frame.header.req_id, ndjson)).is_err() {
                         break;
                     }
                 }

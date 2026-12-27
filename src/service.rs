@@ -5,10 +5,11 @@
 //! Plane 1 (4 KiB seqlock TelemetryPage), and handles `vm.fork()` / Hitless VMM Live-Upgrade
 //! epoch bumps without hanging.
 
-use crate::collector::DataCollector;
+use crate::collector::{DataCollector, SystemInfo};
 use crate::commands::executor::CommandExecutor;
 use crate::commands::{
-    IncomingMessage, PendingScriptsResponse, ScriptCompletionMessage, UnsafeCommandRequest,
+    CommandResponse, IncomingMessage, PendingScriptsResponse, ScriptCompletionMessage,
+    UnsafeCommandRequest,
 };
 use crate::communication::HyperBusCommunicator;
 use crate::config::Config;
@@ -20,7 +21,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::select;
+use tokio::sync::mpsc;
 use tokio::time;
+
+/// Outbound messages produced by concurrently spawned command / script / telemetry tasks
+/// and flushed immediately by the main HyperBus I/O loop without head-of-line blocking.
+enum AsyncOutbound {
+    CommandResponse {
+        req_id: u64,
+        resp: CommandResponse,
+    },
+    RawFrames(Vec<HBusRpcFrame>),
+    ScriptCompletion {
+        req_id: u64,
+        completion: ScriptCompletionMessage,
+    },
+    Error {
+        req_id: u64,
+        channel_id: u16,
+        opcode: u16,
+        msg: String,
+    },
+    Telemetry(SystemInfo),
+    WindowGeometry {
+        snapshot: WindowGeometrySnapshot,
+        force: bool,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -71,7 +98,7 @@ pub struct InfiniService {
     config: Config,
     collector: DataCollector,
     comm: HyperBusCommunicator,
-    command_executor: CommandExecutor,
+    command_executor: Arc<CommandExecutor>,
     debug_mode: bool,
     connection_state: ConnectionState,
     backoff_secs: u64,
@@ -96,7 +123,7 @@ impl InfiniService {
         let transport_cfg = config.to_transport_config();
         let comm = HyperBusCommunicator::new(vm_id, transport_cfg, port_hints);
         let collector = DataCollector::new().expect("DataCollector should initialize");
-        let command_executor = CommandExecutor::new().expect("CommandExecutor should initialize");
+        let command_executor = Arc::new(CommandExecutor::new().expect("CommandExecutor should initialize"));
 
         Self {
             backoff_secs: config.min_backoff_secs,
@@ -165,24 +192,98 @@ impl InfiniService {
         }
     }
 
+    /// Spawn a dedicated OS thread for `DataCollector` so heavy synchronous WMI/sysinfo/Defender
+    /// queries (which are COM thread-affine on Windows and can take 5-25s) NEVER block the
+    /// Tokio async runtime, HyperBus RPC dispatch, or interactive console commands.
+    fn spawn_telemetry_worker(
+        shutdown: Arc<AtomicBool>,
+        out_tx: mpsc::Sender<AsyncOutbound>,
+    ) -> std::sync::mpsc::SyncSender<()> {
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("infiniservice-telemetry".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        error!("Failed to build telemetry worker runtime: {}", e);
+                        return;
+                    }
+                };
+                let mut collector = match DataCollector::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!("Failed to initialize worker DataCollector: {}", e);
+                        return;
+                    }
+                };
+                while !shutdown.load(Ordering::Relaxed) {
+                    match req_rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(()) => {
+                            if shutdown.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match rt.block_on(collector.collect()) {
+                                Ok(sys_info) => {
+                                    let _ = out_tx.blocking_send(AsyncOutbound::Telemetry(sys_info));
+                                }
+                                Err(e) => error!("Telemetry collection error: {}", e),
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("failed to spawn telemetry worker thread");
+        req_tx
+    }
+
     /// Main event loop:
+    /// - Runs non-blocking concurrent RPC dispatch (`tokio::spawn`) so heavy health checks
+    ///   (`APPLICATION_INVENTORY`, `DISK_SPACE`) and WMI telemetry NEVER head-of-line-block
+    ///   interactive console commands (`whoami`, `dir`), heartbeats, or window geometry.
     /// - Publishes Plane 1 seqlock TelemetryPage (fast path, 0 VM-exits in SHM mode)
-    /// - Polls Plane 2 binary RPC frames (or `AF_VSOCK` fallback stream)
+    /// - Drains Plane 2 binary RPC frames (or `AF_VSOCK` fallback stream) at 5ms cadence
     /// - Detects `vm.fork()` / Hitless VMM Live-Upgrade via `session_epoch` & ACPI VMGENID
     /// - Handles quiesce timeout fail-safe and heartbeats
     pub async fn run(&mut self) -> Result<()> {
         info!(
-            "Starting InfiniService HyperBus loop (metrics={}s, telemetry_page={}ms, vsock_port={})",
+            "Starting InfiniService HyperBus loop (metrics={}s, telemetry_page={}ms, vsock_port={}, concurrent_rpc=true)",
             self.config.collection_interval,
             self.config.telemetry_page_interval_ms,
             self.config.hbus_vsock_port
         );
 
         let shutdown_flag = self.shutdown_requested.clone();
-        let mut metrics_interval = time::interval(Duration::from_secs(self.config.collection_interval));
-        let mut rpc_poll_interval = time::interval(Duration::from_millis(25));
+        let (out_tx, mut out_rx) = mpsc::channel::<AsyncOutbound>(256);
+        let telemetry_req_tx = Self::spawn_telemetry_worker(shutdown_flag.clone(), out_tx.clone());
+
+        // Stagger heavy system metrics by 2s so fast window_geometry + app icons publish
+        // immediately on connect instead of waiting behind WMI/Defender collection.
+        let mut metrics_interval = time::interval_at(
+            time::Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(self.config.collection_interval),
+        );
+        let mut window_geo_interval = time::interval(Duration::from_secs(5));
+        let mut rpc_poll_interval = time::interval(Duration::from_millis(5));
         let mut heartbeat_interval =
             time::interval(Duration::from_secs(self.config.keep_alive_interval_secs));
+        let mut last_win_rects: Option<(u32, u32, bool, Vec<WindowRect>)> = None;
+
+        if self.comm.is_connected() {
+            let tx_init = out_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let win_snap = collect_window_geometry_snapshot(wall_time_ns());
+                let _ = tx_init.blocking_send(AsyncOutbound::WindowGeometry {
+                    snapshot: win_snap,
+                    force: true,
+                });
+            });
+        }
 
         loop {
             if shutdown_flag.load(Ordering::Relaxed) {
@@ -201,28 +302,98 @@ impl InfiniService {
             }
 
             select! {
-                _ = metrics_interval.tick() => {
-                    if self.comm.is_connected() {
-                        match self.collector.collect().await {
-                            Ok(sys_info) => {
-                                if let Err(e) = self.comm.publish_system_telemetry(&sys_info, true) {
-                                    warn!("Failed to publish HyperBus telemetry: {}", e);
+                Some(outbound) = out_rx.recv() => {
+                    if !self.comm.is_connected() {
+                        continue;
+                    }
+                    match outbound {
+                        AsyncOutbound::CommandResponse { req_id, resp } => {
+                            if let Err(e) = self.comm.send_command_response(req_id, &resp) {
+                                warn!("Failed to send command response (req_id={}): {}", req_id, e);
+                                self.comm.disconnect();
+                                self.connection_state = ConnectionState::Disconnected;
+                            }
+                        }
+                        AsyncOutbound::RawFrames(frames) => {
+                            for f in frames {
+                                if let Err(e) = self.comm.send_frame(&f) {
+                                    warn!("Failed to send exec frame: {}", e);
                                     self.comm.disconnect();
                                     self.connection_state = ConnectionState::Disconnected;
+                                    break;
                                 }
                             }
-                            Err(e) => error!("Telemetry collection error: {}", e),
+                        }
+                        AsyncOutbound::ScriptCompletion { req_id, completion } => {
+                            if let Err(e) = self.comm.send_script_completion(req_id, &completion) {
+                                warn!("Failed to send script completion (req_id={}): {}", req_id, e);
+                                self.comm.disconnect();
+                                self.connection_state = ConnectionState::Disconnected;
+                            }
+                        }
+                        AsyncOutbound::Error { req_id, channel_id, opcode, msg } => {
+                            let _ = self.comm.send_error(req_id, channel_id, opcode, &msg);
+                        }
+                        AsyncOutbound::Telemetry(sys_info) => {
+                            if let Err(e) = self.comm.publish_system_telemetry(&sys_info, true) {
+                                warn!("Failed to publish HyperBus telemetry: {}", e);
+                                self.comm.disconnect();
+                                self.connection_state = ConnectionState::Disconnected;
+                            }
+                        }
+                        AsyncOutbound::WindowGeometry { snapshot, force } => {
+                            let sig = (
+                                snapshot.screen_width,
+                                snapshot.screen_height,
+                                snapshot.reliable,
+                                snapshot.rects.clone(),
+                            );
+                            if force || last_win_rects.as_ref() != Some(&sig) {
+                                if let Err(e) = self.comm.publish_window_geometry(&snapshot) {
+                                    debug!("Failed to publish HyperBus window geometry: {}", e);
+                                } else {
+                                    last_win_rects = Some(sig);
+                                }
+                            }
                         }
                     }
                 }
 
+                _ = metrics_interval.tick() => {
+                    if self.comm.is_connected() {
+                        // Non-blocking coalesced trigger to dedicated telemetry thread
+                        let _ = telemetry_req_tx.try_send(());
+                    }
+                }
+
+                _ = window_geo_interval.tick(), if self.comm.is_connected() => {
+                    let tx_geo = out_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let win_snap = collect_window_geometry_snapshot(wall_time_ns());
+                        let _ = tx_geo.blocking_send(AsyncOutbound::WindowGeometry {
+                            snapshot: win_snap,
+                            force: false,
+                        });
+                    });
+                }
+
                 _ = rpc_poll_interval.tick(), if self.comm.is_connected() => {
-                    match self.poll_and_dispatch_once().await {
-                        Ok(true) => debug!("Dispatched HyperBus RPC frame"),
-                        Ok(false) => {}
-                        Err(e) => {
-                            if self.debug_mode {
-                                debug!("HyperBus RPC poll error: {}", e);
+                    // Drain all queued inbound frames without waiting for the next tick
+                    for _ in 0..32 {
+                        match self.comm.recv_frame() {
+                            Ok(Some(frame)) => {
+                                if let Err(e) = self.dispatch_frame_concurrent(frame, &out_tx, &telemetry_req_tx).await {
+                                    if self.debug_mode {
+                                        debug!("HyperBus RPC dispatch error: {}", e);
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                warn!("HyperBus RPC recv error ({}); marking disconnected", e);
+                                self.comm.disconnect();
+                                self.connection_state = ConnectionState::Disconnected;
+                                break;
                             }
                         }
                     }
@@ -242,7 +413,16 @@ impl InfiniService {
                             info!("HyperBus reconnected in mode: {}", mode);
                             self.connection_state = ConnectionState::Connected(mode);
                             self.backoff_secs = self.config.min_backoff_secs;
+                            last_win_rects = None;
                             let _ = self.comm.send_handshake();
+                            let tx_geo = out_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let win_snap = collect_window_geometry_snapshot(wall_time_ns());
+                                let _ = tx_geo.blocking_send(AsyncOutbound::WindowGeometry {
+                                    snapshot: win_snap,
+                                    force: true,
+                                });
+                            });
                         }
                         Err(e) => {
                             self.backoff_secs = (self.backoff_secs * 2).min(self.config.max_backoff_secs);
@@ -253,6 +433,283 @@ impl InfiniService {
                 }
             }
         }
+    }
+
+    /// Non-blocking concurrent dispatcher used by `run()`.
+    /// Spawns `HBUS_CHAN_SYS_EXEC` commands/scripts on independent Tokio tasks and triggers
+    /// `INTRO_OP_TELEMETRY_REQ` on the dedicated telemetry thread so slow WMI / health-check
+    /// commands NEVER head-of-line-block interactive console commands or heartbeats.
+    async fn dispatch_frame_concurrent(
+        &mut self,
+        frame: HBusRpcFrame,
+        out_tx: &mpsc::Sender<AsyncOutbound>,
+        telemetry_req_tx: &std::sync::mpsc::SyncSender<()>,
+    ) -> Result<()> {
+        let req_id = frame.header.req_id;
+        let chan = frame.header.channel_id;
+        let op = frame.header.opcode;
+        let caps = self.comm.granted_caps();
+
+        let req_cap = required_capability_for_channel(chan, op);
+        if !hbus_capability_allowed(caps, req_cap) {
+            let msg = format!(
+                "capability denied for channel {} opcode {} (granted=0x{:x}, required=0x{:x})",
+                chan, op, caps, req_cap
+            );
+            let _ = self.comm.send_error(req_id, chan, op, &msg);
+            return Err(anyhow!(msg));
+        }
+
+        if chan == HBUS_CHAN_SYS_EXEC {
+            let executor = Arc::clone(&self.command_executor);
+            let tx = out_tx.clone();
+            let epoch = self.comm.session_epoch();
+            let payload = frame.payload;
+            match op {
+                EXEC_OP_SAFE_CMD => match serde_json::from_slice::<IncomingMessage>(&payload) {
+                    Ok(IncomingMessage::UnsafeCommand(cmd)) => {
+                        tokio::spawn(async move {
+                            match executor.execute_unsafe(cmd).await {
+                                Ok(resp) => {
+                                    let _ = tx
+                                        .send(AsyncOutbound::CommandResponse { req_id, resp })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(AsyncOutbound::Error {
+                                            req_id,
+                                            channel_id: HBUS_CHAN_SYS_EXEC,
+                                            opcode: op,
+                                            msg: format!("command execution error: {}", e),
+                                        })
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    Ok(msg) => {
+                        // SafeCommand handlers may perform synchronous COM/WMI or system scans
+                        // (`!Send` on Windows), so isolate them on Tokio's blocking pool.
+                        tokio::task::spawn_blocking(move || {
+                            let rt = match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt) => rt,
+                                Err(e) => {
+                                    let _ = tx.blocking_send(AsyncOutbound::Error {
+                                        req_id,
+                                        channel_id: HBUS_CHAN_SYS_EXEC,
+                                        opcode: op,
+                                        msg: format!("worker runtime error: {}", e),
+                                    });
+                                    return;
+                                }
+                            };
+                            match rt.block_on(executor.execute(msg)) {
+                                Ok(resp) => {
+                                    let _ = tx.blocking_send(AsyncOutbound::CommandResponse {
+                                        req_id,
+                                        resp,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = tx.blocking_send(AsyncOutbound::Error {
+                                        req_id,
+                                        channel_id: HBUS_CHAN_SYS_EXEC,
+                                        opcode: op,
+                                        msg: format!("command execution error: {}", e),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let _ = self.comm.send_error(
+                            req_id,
+                            HBUS_CHAN_SYS_EXEC,
+                            op,
+                            &format!("invalid command payload: {}", e),
+                        );
+                    }
+                },
+                EXEC_OP_RUN => {
+                    tokio::spawn(async move {
+                        match serde_json::from_slice::<ExecRequest>(&payload) {
+                            Ok(req) => {
+                                let started = Instant::now();
+                                let raw_cmd = if req.args.is_empty() {
+                                    req.command.clone()
+                                } else {
+                                    format!("{} {}", req.command, req.args.join(" "))
+                                };
+                                let unsafe_req = UnsafeCommandRequest {
+                                    id: format!("exec-{}", req.exec_id),
+                                    raw_command: raw_cmd,
+                                    shell: if cfg!(windows) {
+                                        Some("powershell".to_string())
+                                    } else {
+                                        Some("sh".to_string())
+                                    },
+                                    timeout: Some((req.timeout_ms / 1000).max(1)),
+                                    working_dir: if req.cwd.is_empty() {
+                                        None
+                                    } else {
+                                        Some(req.cwd.clone())
+                                    },
+                                    env_vars: None,
+                                    run_as: None,
+                                };
+                                match executor.execute_unsafe(unsafe_req).await {
+                                    Ok(cmd_resp) => {
+                                        let mut frames = Vec::with_capacity(3);
+                                        if !cmd_resp.stdout.is_empty() {
+                                            let chunk = ExecChunk {
+                                                exec_id: req.exec_id,
+                                                stream_id: 1,
+                                                seq: 0,
+                                                data: cmd_resp.stdout.into_bytes(),
+                                                eof: true,
+                                            };
+                                            frames.push(HBusRpcFrame::new(
+                                                HBUS_CHAN_SYS_EXEC,
+                                                EXEC_OP_CHUNK,
+                                                req_id,
+                                                epoch,
+                                                chunk.encode_binary(),
+                                                HBUS_FLAG_RESPONSE | HBUS_FLAG_STREAM_EOF,
+                                            ));
+                                        }
+                                        if !cmd_resp.stderr.is_empty() {
+                                            let chunk = ExecChunk {
+                                                exec_id: req.exec_id,
+                                                stream_id: 2,
+                                                seq: 1,
+                                                data: cmd_resp.stderr.into_bytes(),
+                                                eof: true,
+                                            };
+                                            frames.push(HBusRpcFrame::new(
+                                                HBUS_CHAN_SYS_EXEC,
+                                                EXEC_OP_CHUNK,
+                                                req_id,
+                                                epoch,
+                                                chunk.encode_binary(),
+                                                HBUS_FLAG_RESPONSE | HBUS_FLAG_STREAM_EOF,
+                                            ));
+                                        }
+                                        let exit = ExecExit {
+                                            exec_id: req.exec_id,
+                                            exit_code: cmd_resp
+                                                .exit_code
+                                                .unwrap_or(if cmd_resp.success { 0 } else { -1 }),
+                                            elapsed_us: started.elapsed().as_micros() as u64,
+                                        };
+                                        frames.push(HBusRpcFrame::new(
+                                            HBUS_CHAN_SYS_EXEC,
+                                            EXEC_OP_EXIT,
+                                            req_id,
+                                            epoch,
+                                            exit.encode_binary().to_vec(),
+                                            HBUS_FLAG_RESPONSE | HBUS_FLAG_STREAM_EOF,
+                                        ));
+                                        let _ = tx.send(AsyncOutbound::RawFrames(frames)).await;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(AsyncOutbound::Error {
+                                                req_id,
+                                                channel_id: HBUS_CHAN_SYS_EXEC,
+                                                opcode: op,
+                                                msg: format!("exec error: {}", e),
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AsyncOutbound::Error {
+                                        req_id,
+                                        channel_id: HBUS_CHAN_SYS_EXEC,
+                                        opcode: op,
+                                        msg: format!("invalid exec request: {}", e),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                EXEC_OP_PENDING_SCRIPTS => {
+                    tokio::spawn(async move {
+                        match serde_json::from_slice::<PendingScriptsResponse>(&payload) {
+                            Ok(pending) => {
+                                for script in &pending.scripts {
+                                    let req = UnsafeCommandRequest {
+                                        id: script.execution_id.clone(),
+                                        raw_command: script.script_content.clone(),
+                                        shell: Some(script.shell.clone()),
+                                        timeout: Some(script.timeout_seconds),
+                                        working_dir: None,
+                                        env_vars: None,
+                                        run_as: script.run_as.clone(),
+                                    };
+                                    let completion = match executor.execute_unsafe(req).await {
+                                        Ok(r) => ScriptCompletionMessage {
+                                            execution_id: script.execution_id.clone(),
+                                            exit_code: r.exit_code.unwrap_or(-1),
+                                            stdout: r.stdout,
+                                            stderr: r.stderr,
+                                            log_file: None,
+                                        },
+                                        Err(e) => ScriptCompletionMessage {
+                                            execution_id: script.execution_id.clone(),
+                                            exit_code: -1,
+                                            stdout: String::new(),
+                                            stderr: format!("Execution error: {}", e),
+                                            log_file: None,
+                                        },
+                                    };
+                                    let _ = tx
+                                        .send(AsyncOutbound::ScriptCompletion {
+                                            req_id,
+                                            completion,
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(AsyncOutbound::Error {
+                                        req_id,
+                                        channel_id: HBUS_CHAN_SYS_EXEC,
+                                        opcode: op,
+                                        msg: format!("invalid pending scripts payload: {}", e),
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                _ => {
+                    let _ = self.comm.send_error(
+                        req_id,
+                        HBUS_CHAN_SYS_EXEC,
+                        op,
+                        &format!("unsupported SYS_EXEC opcode {}", op),
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        if chan == HBUS_CHAN_INTROSPECTION && op == INTRO_OP_TELEMETRY_REQ {
+            let _ = telemetry_req_tx.try_send(());
+            return Ok(());
+        }
+
+        // Fast control / introspection / clipboard / secret / port-hint frames run inline (<1ms)
+        self.dispatch_frame(frame).await
     }
 
     /// Poll a single inbound HyperBus binary RPC frame and dispatch it to the owning channel handler.
@@ -569,18 +1026,46 @@ impl InfiniService {
                 Ok(())
             }
             INTRO_OP_WINDOW_GEOMETRY => {
-                let win: WindowGeometry = serde_json::from_slice(payload)?;
-                self.comm.windows.upsert(win);
-                let resp = HBusRpcFrame::new(
-                    HBUS_CHAN_INTROSPECTION,
-                    INTRO_OP_WINDOW_GEOMETRY,
-                    req_id,
-                    epoch,
-                    (self.comm.windows.count() as u32).to_le_bytes().to_vec(),
-                    HBUS_FLAG_RESPONSE,
-                );
-                self.comm.send_frame(&resp)?;
-                Ok(())
+                // Support both host-initiated geometry snapshot requests (empty payload or
+                // `{"request":true}` / `{"type":"window_geometry_request"}`) and single-window
+                // upsert frames for backward compatibility.
+                let is_snapshot_request = payload.is_empty()
+                    || serde_json::from_slice::<serde_json::Value>(payload)
+                        .ok()
+                        .map(|v| {
+                            v.get("request").and_then(|r| r.as_bool()) == Some(true)
+                                || v.get("type").and_then(|t| t.as_str())
+                                    == Some("window_geometry_request")
+                        })
+                        .unwrap_or(false);
+
+                if is_snapshot_request {
+                    let snap = collect_window_geometry_snapshot(now_ns);
+                    let wire = serde_json::to_vec(&snap)?;
+                    let resp = HBusRpcFrame::new(
+                        HBUS_CHAN_INTROSPECTION,
+                        INTRO_OP_WINDOW_GEOMETRY,
+                        req_id,
+                        epoch,
+                        wire,
+                        HBUS_FLAG_RESPONSE,
+                    );
+                    self.comm.send_frame(&resp)?;
+                    Ok(())
+                } else {
+                    let win: WindowGeometry = serde_json::from_slice(payload)?;
+                    self.comm.windows.upsert(win);
+                    let resp = HBusRpcFrame::new(
+                        HBUS_CHAN_INTROSPECTION,
+                        INTRO_OP_WINDOW_GEOMETRY,
+                        req_id,
+                        epoch,
+                        (self.comm.windows.count() as u32).to_le_bytes().to_vec(),
+                        HBUS_FLAG_RESPONSE,
+                    );
+                    self.comm.send_frame(&resp)?;
+                    Ok(())
+                }
             }
             _ => {
                 let msg = format!("unsupported INTROSPECTION opcode {}", op);

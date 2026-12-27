@@ -8,6 +8,100 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
+/// Decode raw process output bytes to UTF-8.
+///
+/// Fast path: valid UTF-8 (all Linux output + PowerShell with UTF-8 output encoding)
+/// is returned directly without allocation overhead from transcoding.
+///
+/// Windows fallback: `cmd.exe` and legacy Win32 console utilities emit OEM codepage
+/// bytes (e.g. CP850 on Spanish Windows, CP437 on US Windows) or ANSI codepage
+/// bytes (e.g. CP1252). Rather than mangling accented characters into U+FFFD (``)
+/// via `String::from_utf8_lossy`, we decode via Win32 `MultiByteToWideChar`
+/// trying `CP_OEMCP` -> `CP_ACP` -> permissive `CP_OEMCP` -> `from_utf8_lossy`.
+fn decode_windows_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        const CP_ACP: u32 = 0;
+        const CP_OEMCP: u32 = 1;
+        const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+        if let Some(decoded) = decode_windows_codepage(bytes, CP_OEMCP, MB_ERR_INVALID_CHARS) {
+            return decoded;
+        }
+        if let Some(decoded) = decode_windows_codepage(bytes, CP_ACP, MB_ERR_INVALID_CHARS) {
+            return decoded;
+        }
+        if let Some(decoded) = decode_windows_codepage(bytes, CP_OEMCP, 0) {
+            return decoded;
+        }
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32, flags: u32) -> Option<String> {
+    use std::ffi::c_int;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: c_int,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: c_int,
+        ) -> c_int;
+    }
+
+    let len = c_int::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return Some(String::new());
+    }
+
+    // SAFETY: `bytes` points to `len` readable bytes; passing null/0 queries required UTF-16 length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has length `needed` matching the sizing query above.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+
+    String::from_utf16(&wide[..written as usize]).ok()
+}
+
 /// Executor for unsafe, raw commands - NO RESTRICTIONS
 pub struct UnsafeCommandExecutor {
     os_info: &'static crate::os_detection::OsInfo,
@@ -176,8 +270,8 @@ impl UnsafeCommandExecutor {
         let output = cmd.output()
             .context("Failed to execute command")?;
         
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = decode_windows_output(&output.stdout);
+        let stderr = decode_windows_output(&output.stderr);
         let exit_code = output.status.code().unwrap_or(-1);
         
         debug!("Command completed with exit code: {}", exit_code);
@@ -209,8 +303,8 @@ impl UnsafeCommandExecutor {
             let output = child.wait_with_output().await
                 .context("Failed to wait for command")?;
             
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stdout = decode_windows_output(&output.stdout);
+            let stderr = decode_windows_output(&output.stderr);
             let exit_code = output.status.code().unwrap_or(-1);
             
             Ok::<_, anyhow::Error>((stdout, stderr, exit_code))
@@ -281,6 +375,13 @@ pub fn audit_unsafe_command(request: &UnsafeCommandRequest) {
 mod tests {
     use super::*;
     
+    #[test]
+    fn test_decode_windows_output_preserves_utf8_accents() {
+        let sample = "El término 'foo' no se reconoce como nombre de un cmdlet, función — línea: 1 Carácter: 1 (áéíóúñÁÉÍÓÚÑ)";
+        assert_eq!(decode_windows_output(sample.as_bytes()), sample);
+        assert_eq!(decode_windows_output(b""), "");
+    }
+
     #[tokio::test]
     async fn test_unsafe_executor_creation() {
         let executor = UnsafeCommandExecutor::new();

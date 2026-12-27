@@ -76,7 +76,8 @@ winapi = { version = "0.3", features = [
     "psapi", "winnt", "handleapi", "fileapi", "errhandlingapi",
     "setupapi", "devguid", "winreg", "winbase", "commapi",
     "ioapiset", "synchapi", "minwinbase", "winerror",
-    "securitybaseapi", "memoryapi"
+    "securitybaseapi", "memoryapi", "namedpipeapi", "libloaderapi",
+    "wingdi"
 ] }
 
 # Windows service management

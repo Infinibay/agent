@@ -88,6 +88,18 @@ fn apply_env_overrides(config: &mut Config) {
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
 
+    // One-shot interactive user-session window geometry helper (invoked by the Windows
+    // Session 0 service via `CreateProcessAsUserW` or directly for diagnostics).
+    if args.iter().any(|a| a == "--collect-window-geometry") {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let snap = infiniservice::hyperbus::collect_window_geometry_snapshot(now_ns);
+        println!("{}", serde_json::to_string(&snap)?);
+        return Ok(());
+    }
+
     #[cfg(target_os = "windows")]
     {
         if args.len() == 1 && !args.contains(&"--console".to_string()) {

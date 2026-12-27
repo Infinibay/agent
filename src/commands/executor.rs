@@ -84,6 +84,31 @@ impl CommandExecutor {
         }
     }
     
+    /// Execute an unsafe/raw shell command directly.
+    /// Unlike `execute()` (which also routes Windows COM/WMI `SafeCommand` handlers that are
+    /// `!Send` across `.await`), `execute_unsafe()` is strictly `Send` on every platform and
+    /// safe to run inside `tokio::spawn`.
+    pub async fn execute_unsafe(&self, cmd: super::UnsafeCommandRequest) -> Result<CommandResponse> {
+        let start_time = Instant::now();
+        warn!("⚠️ Routing to UNSAFE command executor: {}", cmd.id);
+        warn!("⚠️ Executing raw command: {}", cmd.raw_command);
+
+        match self.unsafe_executor.execute(cmd.clone()).await {
+            Ok(mut response) => {
+                response.execution_time_ms = start_time.elapsed().as_millis() as u64;
+                Ok(response)
+            }
+            Err(e) => {
+                error!("Unsafe command execution failed: {}", e);
+                Ok(error_response(
+                    cmd.id,
+                    &format!("Command execution failed: {}", e),
+                    "unsafe",
+                ))
+            }
+        }
+    }
+
     /// Check if the executor is ready
     pub fn is_ready(&self) -> bool {
         true

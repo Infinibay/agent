@@ -14,8 +14,10 @@ pub mod abi;
 pub mod channels;
 pub mod shm;
 pub mod transport;
+pub mod window_geometry;
 
 pub use abi::*;
 pub use channels::*;
 pub use shm::*;
 pub use transport::*;
+pub use window_geometry::*;
