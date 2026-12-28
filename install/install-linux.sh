@@ -105,8 +105,7 @@ mkdir -p "$SECRET_DIR"
 chown root:root "$SECRET_DIR"
 chmod 700 "$SECRET_DIR"
 if [ -n "${INFINISERVICE_SHARED_SECRET:-}" ]; then
-    umask 077
-    printf 'INFINISERVICE_SHARED_SECRET=%s\n' "$INFINISERVICE_SHARED_SECRET" > "$SECRET_FILE"
+    (umask 077 && printf 'INFINISERVICE_SHARED_SECRET=%s\n' "$INFINISERVICE_SHARED_SECRET" > "$SECRET_FILE")
     chown root:root "$SECRET_FILE"
     chmod 600 "$SECRET_FILE"
     echo "✅ Installed per-VM agent secret (root-only): $SECRET_FILE"
@@ -161,23 +160,37 @@ EnvironmentFile=-/etc/infiniservice/agent.env
 WantedBy=multi-user.target
 EOF
 
+chmod 644 "$SERVICE_FILE"
 echo "✅ Created systemd service file: $SERVICE_FILE"
 
-# Set proper permissions
+# Set proper permissions and SELinux contexts (required on Fedora/RHEL enforcing)
 chown root:root "$INSTALL_PATH" -R
 chmod 755 "$INSTALL_PATH"
+if command -v chcon >/dev/null 2>&1; then
+    chcon -t bin_t "$DEST_EXE" 2>/dev/null || true
+fi
+if command -v semanage >/dev/null 2>&1; then
+    semanage fcontext -a -t bin_t "$DEST_EXE" 2>/dev/null || semanage fcontext -m -t bin_t "$DEST_EXE" 2>/dev/null || true
+fi
+if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$SERVICE_FILE" "$SECRET_DIR" "$SECRET_FILE" 2>/dev/null || true
+fi
 
-# Reload systemd and enable service
-systemctl daemon-reload
+# Enable service (works both live and inside installer chroots such as Anaconda %post / curtin)
 systemctl enable "$SERVICE_NAME"
 echo "✅ Service enabled for auto-start"
 
-# Start the service
-echo "🚀 Starting Infiniservice..."
-if systemctl start "$SERVICE_NAME"; then
-    echo "✅ Infiniservice started successfully!"
+# Only reload/start when booted under systemd (calling daemon-reload in a chroot fails under set -e)
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    echo "🚀 Starting Infiniservice..."
+    if systemctl start "$SERVICE_NAME"; then
+        echo "✅ Infiniservice started successfully!"
+    else
+        echo "⚠️ Service created but failed to start. Check logs with: journalctl -u $SERVICE_NAME"
+    fi
 else
-    echo "⚠️ Service created but failed to start. Check logs with: journalctl -u $SERVICE_NAME"
+    echo "ℹ️ Installer chroot detected (systemd not PID 1); Infiniservice will start on first boot"
 fi
 
 # Create uninstall script
@@ -219,10 +232,12 @@ EOF
 chmod +x "$UNINSTALL_SCRIPT"
 echo "✅ Created uninstall script: $UNINSTALL_SCRIPT"
 
-# Display service status
-echo ""
-echo "📊 Service Status:"
-systemctl status "$SERVICE_NAME" --no-pager -l || true
+# Display service status (only when booted under systemd)
+if [ -d /run/systemd/system ]; then
+    echo ""
+    echo "📊 Service Status:"
+    systemctl status "$SERVICE_NAME" --no-pager -l || true
+fi
 
 echo ""
 echo "🎉 Infiniservice installation completed successfully!"
