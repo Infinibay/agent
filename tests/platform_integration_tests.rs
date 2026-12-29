@@ -324,8 +324,13 @@ mod safe_executor_tests {
         if !response.success {
             let stderr = response.stderr;
             assert!(
-                stderr.contains("dpkg") || stderr.contains("rpm") || stderr.contains("winget")
-                    || stderr.contains("not found") || stderr.contains("Failed"),
+                stderr.contains("dpkg")
+                    || stderr.contains("rpm")
+                    || stderr.contains("pacman")
+                    || stderr.contains("winget")
+                    || stderr.contains("No supported package manager")
+                    || stderr.contains("not found")
+                    || stderr.contains("Failed"),
                 "Unexpected error: {}",
                 stderr
             );

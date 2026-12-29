@@ -189,4 +189,18 @@ mod tests {
         assert!(envs.contains(&(OsStr::new(ENV_JOIN_COMPUTER_NAME), Some(OsStr::new("WS-01")))));
         assert!(envs.contains(&(OsStr::new("INFINISERVICE_SHARED_SECRET"), None)));
     }
+
+    #[test]
+    fn domain_join_clears_blank_optional_ou_and_computer_name() {
+        let cmd = build_domain_join_command(
+            "corp.local",
+            "CORP\\svc",
+            "pw",
+            Some("   "),
+            None,
+        );
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(ENV_JOIN_OU), None)));
+        assert!(envs.contains(&(OsStr::new(ENV_JOIN_COMPUTER_NAME), None)));
+    }
 }

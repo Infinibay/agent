@@ -23,3 +23,13 @@ impl ProcessController {
         ProcessController
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_controller_marker_constructs() {
+        let _pc = ProcessController::new();
+    }
+}

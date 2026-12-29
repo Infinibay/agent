@@ -129,7 +129,8 @@ fn test_os_detection() -> Result<()> {
             LinuxDistro::RedHat => println!("   -> RHEL detected (yum/rpm/firewalld)"),
             LinuxDistro::Arch => println!("   -> Arch detected (pacman)"),
             LinuxDistro::OpenSUSE => println!("   -> OpenSUSE detected (zypper/rpm)"),
-            LinuxDistro::Unknown => println!("   -> Unknown Linux distribution"),
+            LinuxDistro::Alpine => println!("   -> Alpine detected (apk)"),
+            LinuxDistro::Unknown(name) => println!("   -> Unknown Linux distribution ({})", name),
         }
     }
 
@@ -405,20 +406,27 @@ fn test_disk_cleanup_estimation() -> Result<()> {
 #[cfg(target_os = "linux")]
 async fn test_health_checks() -> Result<()> {
     use infiniservice::commands::autochecks::health_checks::{
-        LinuxUpdatesCheck, LinuxSecurityCheck, HealthCheck, CheckContext, VmInfo,
-        MetricsHistory, AutoCheckConfig, HealthStatus
+        LinuxSecurityCheck, LinuxUpdatesCheck,
     };
+    use infiniservice::commands::autochecks::{
+        AutoCheckConfig, CheckContext, HealthCheck, HealthStatus, MetricsHistory, VmInfo,
+    };
+    use sysinfo::System;
 
     println!("   Running health checks...");
 
+    let mut sys = System::new_all();
+    sys.refresh_memory();
+    let os_info = get_os_info();
+
     let context = CheckContext {
         vm_info: VmInfo {
-            cpu_count: num_cpus::get() as u32,
-            memory_mb: sys_info::mem_info().map(|m| m.total as u64 / 1024).unwrap_or(0),
+            cpu_count: std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1),
+            memory_mb: sys.total_memory() / (1024 * 1024),
             os_type: "Linux".to_string(),
-            os_version: sys_info::linux_os_release()
-                .map(|r| r.pretty_name.unwrap_or_default())
-                .unwrap_or_else(|_| "Unknown".to_string()),
+            os_version: os_info.version.clone(),
         },
         metrics_history: MetricsHistory {
             cpu_usage: vec![],
@@ -439,6 +447,7 @@ async fn test_health_checks() -> Result<()> {
         Ok(result) => {
             let status_icon = match result.status {
                 HealthStatus::Healthy => "OK",
+                HealthStatus::Info => "INFO",
                 HealthStatus::Warning => "WARN",
                 HealthStatus::Critical => "CRIT",
             };
@@ -460,6 +469,7 @@ async fn test_health_checks() -> Result<()> {
         Ok(result) => {
             let status_icon = match result.status {
                 HealthStatus::Healthy => "OK",
+                HealthStatus::Info => "INFO",
                 HealthStatus::Warning => "WARN",
                 HealthStatus::Critical => "CRIT",
             };
@@ -619,74 +629,6 @@ fn print_command_response(cmd_name: &str, response: &CommandResponse) {
                     }
                     if let Some(rules) = data.get("rules_count").and_then(|v| v.as_u64()) {
                         println!("      Rules: {}", rules);
-                    }
-                }
-                _ => {
-                    println!("      Data: {:?}", data);
-                }
-            }
-        }
-    }
-}
-
-/// Helper to print command response details
-#[cfg(target_os = "linux")]
-fn print_command_response(cmd_name: &str, response: &CommandResponse) {
-    println!("      Response ID: {}", response.id);
-    println!("      Success: {}", response.success);
-    println!("      Execution Time: {} ms", response.execution_time_ms);
-    println!("      Command Type: {}", response.command_type);
-
-    if !response.success {
-        if !response.stderr.is_empty() {
-            println!("      Error: {}", response.stderr);
-        }
-    } else {
-        if let Some(data) = &response.data {
-            // Pretty print a summary of the data
-            match cmd_name {
-                "CheckLinuxUpdates" => {
-                    if let Some(count) = data.get("total_pending_count").and_then(|v| v.as_u64()) {
-                        println!("      Pending Updates: {}", count);
-                    }
-                    if let Some(security) = data.get("security_updates_count").and_then(|v| v.as_u64()) {
-                        println!("      Security Updates: {}", security);
-                    }
-                    if let Some(pm) = data.get("package_manager").and_then(|v| v.as_str()) {
-                        println!("      Package Manager: {}", pm);
-                    }
-                }
-                "GetLinuxSecurityStatus" => {
-                    if let Some(fw) = data.get("firewall") {
-                        if let Some(enabled) = fw.get("enabled").and_then(|v| v.as_bool()) {
-                            let status = if enabled { "Enabled" } else { "Disabled" };
-                            println!("      Firewall: {}", status);
-                        }
-                        if let Some(fw_type) = fw.get("firewall_type").and_then(|v| v.as_str()) {
-                            println!("      Firewall Type: {}", fw_type);
-                        }
-                    }
-                    if let Some(sm) = data.get("security_module") {
-                        if let Some(sm_type) = sm.get("module_type").and_then(|v| v.as_str()) {
-                            println!("      Security Module: {}", sm_type);
-                        }
-                    }
-                }
-                "CheckFirewallStatus" => {
-                    if let Some(enabled) = data.get("enabled").and_then(|v| v.as_bool()) {
-                        let status = if enabled { "Enabled" } else { "Disabled" };
-                        println!("      Status: {}", status);
-                    }
-                    if let Some(fw_type) = data.get("firewall_type").and_then(|v| v.as_str()) {
-                        println!("      Type: {}", fw_type);
-                    }
-                    if let Some(rules) = data.get("rules_count").and_then(|v| v.as_u64()) {
-                        println!("      Rules: {}", rules);
-                    }
-                }
-                "GetInstalledApplications" => {
-                    if let Some(apps) = data.as_array() {
-                        println!("      Total Applications: {}", apps.len());
                     }
                 }
                 _ => {

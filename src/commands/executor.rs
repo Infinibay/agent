@@ -177,4 +177,47 @@ mod tests {
         let response = result.unwrap();
         assert_eq!(response.command_type, "unsafe");
     }
+
+    #[tokio::test]
+    async fn test_execute_rejects_non_command_messages() {
+        let executor = CommandExecutor::new().unwrap();
+        assert!(executor.execute(IncomingMessage::Metrics).await.is_err());
+        assert!(executor
+            .execute(IncomingMessage::KeepAliveResponse(
+                crate::commands::KeepAliveResponse {
+                    sequence_number: 1,
+                    timestamp: "2026-01-01T00:00:00Z".to_string(),
+                }
+            ))
+            .await
+            .is_err());
+        assert!(executor
+            .execute(IncomingMessage::PendingScriptsResponse(
+                crate::commands::PendingScriptsResponse {
+                    timestamp: "2026-01-01T00:00:00Z".to_string(),
+                    scripts: vec![],
+                }
+            ))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_execute_unsafe_direct_is_send_and_returns_stdout() {
+        let executor = CommandExecutor::new().unwrap();
+        let cmd = UnsafeCommandRequest {
+            id: "direct-unsafe-1".to_string(),
+            raw_command: "echo direct-ok".to_string(),
+            shell: Some("sh".to_string()),
+            timeout: Some(5),
+            working_dir: None,
+            env_vars: None,
+            run_as: None,
+        };
+        let handle = tokio::spawn(async move { executor.execute_unsafe(cmd).await });
+        let resp = handle.await.unwrap().unwrap();
+        assert!(resp.success);
+        assert_eq!(resp.command_type, "unsafe");
+        assert!(resp.stdout.contains("direct-ok"));
+    }
 }

@@ -28,17 +28,7 @@ pub async fn join(
     log.push_str(&format!("=== Joining domain: {} ===\n", domain));
 
     // 1. Install realmd + sssd toolchain for the distro.
-    let install_cmd = match distro {
-        LinuxDistro::Ubuntu | LinuxDistro::Debian => Some(
-            "export DEBIAN_FRONTEND=noninteractive; \
-             apt-get update && apt-get install -y \
-             realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit",
-        ),
-        LinuxDistro::Fedora | LinuxDistro::RedHat | LinuxDistro::CentOS => Some(
-            "dnf install -y realmd sssd sssd-tools adcli samba-common-tools oddjob oddjob-mkhomedir",
-        ),
-        _ => None,
-    };
+    let install_cmd = install_command_for_distro(distro);
 
     if let Some(cmd) = install_cmd {
         log.push_str("\n=== Installing realmd / sssd ===\n");
@@ -61,18 +51,7 @@ pub async fn join(
 
     // 2. Build the realm join command. The password comes via stdin so it is
     //    never visible in `ps`. OU / computer name are optional realm flags.
-    let mut realm_cmd = format!(
-        "realm join --user={} --stdin-password",
-        shell_quote(username)
-    );
-    if let Some(ou_dn) = ou.filter(|s| !s.trim().is_empty()) {
-        realm_cmd.push_str(&format!(" --computer-ou={}", shell_quote(ou_dn)));
-    }
-    if let Some(name) = computer_name.filter(|s| !s.trim().is_empty()) {
-        realm_cmd.push_str(&format!(" --computer-name={}", shell_quote(name)));
-    }
-    realm_cmd.push(' ');
-    realm_cmd.push_str(&shell_quote(domain));
+    let realm_cmd = build_realm_join_command(domain, username, ou, computer_name);
 
     log.push_str("\n=== realm join ===\n");
     match run_sh_with_stdin(&realm_cmd, password) {
@@ -119,6 +98,41 @@ pub async fn join(
     });
 
     Ok((log, warnings, Some(data)))
+}
+
+fn install_command_for_distro(distro: &LinuxDistro) -> Option<&'static str> {
+    match distro {
+        LinuxDistro::Ubuntu | LinuxDistro::Debian => Some(
+            "export DEBIAN_FRONTEND=noninteractive; \
+             apt-get update && apt-get install -y \
+             realmd sssd sssd-tools libnss-sss libpam-sss adcli samba-common-bin oddjob oddjob-mkhomedir packagekit",
+        ),
+        LinuxDistro::Fedora | LinuxDistro::RedHat | LinuxDistro::CentOS => Some(
+            "dnf install -y realmd sssd sssd-tools adcli samba-common-tools oddjob oddjob-mkhomedir",
+        ),
+        _ => None,
+    }
+}
+
+fn build_realm_join_command(
+    domain: &str,
+    username: &str,
+    ou: Option<&str>,
+    computer_name: Option<&str>,
+) -> String {
+    let mut realm_cmd = format!(
+        "realm join --user={} --stdin-password",
+        shell_quote(username)
+    );
+    if let Some(ou_dn) = ou.filter(|s| !s.trim().is_empty()) {
+        realm_cmd.push_str(&format!(" --computer-ou={}", shell_quote(ou_dn)));
+    }
+    if let Some(name) = computer_name.filter(|s| !s.trim().is_empty()) {
+        realm_cmd.push_str(&format!(" --computer-name={}", shell_quote(name)));
+    }
+    realm_cmd.push(' ');
+    realm_cmd.push_str(&shell_quote(domain));
+    realm_cmd
 }
 
 /// POSIX single-quote escaping: wrap in single quotes, and close/reopen
@@ -189,4 +203,66 @@ fn run_sh_with_stdin(cmd: &str, stdin_data: &str) -> Result<String> {
         combined.push_str(&stderr);
     }
     Ok(combined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_safely_escapes_single_quotes_and_metachars() {
+        assert_eq!(shell_quote("corp.example.com"), "'corp.example.com'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("$(rm -rf /);`id`"), "'$(rm -rf /);`id`'");
+    }
+
+    #[test]
+    fn install_command_selects_expected_package_manager_per_distro() {
+        assert!(install_command_for_distro(&LinuxDistro::Ubuntu)
+            .unwrap()
+            .contains("apt-get install"));
+        assert!(install_command_for_distro(&LinuxDistro::Debian)
+            .unwrap()
+            .contains("apt-get install"));
+        assert!(install_command_for_distro(&LinuxDistro::Fedora)
+            .unwrap()
+            .contains("dnf install"));
+        assert!(install_command_for_distro(&LinuxDistro::RedHat)
+            .unwrap()
+            .contains("dnf install"));
+        assert!(install_command_for_distro(&LinuxDistro::Arch).is_none());
+    }
+
+    #[test]
+    fn build_realm_join_command_quotes_args_and_skips_blank_optionals() {
+        let minimal = build_realm_join_command("corp.local", "admin", Some("  "), None);
+        assert_eq!(
+            minimal,
+            "realm join --user='admin' --stdin-password 'corp.local'"
+        );
+
+        let full = build_realm_join_command(
+            "corp.local",
+            "o'brien",
+            Some("OU=Dev,DC=corp,DC=local"),
+            Some("WS-01"),
+        );
+        assert!(full.contains("--user='o'\\''brien'"));
+        assert!(full.contains("--computer-ou='OU=Dev,DC=corp,DC=local'"));
+        assert!(full.contains("--computer-name='WS-01'"));
+        assert!(full.ends_with(" 'corp.local'"));
+    }
+
+    #[test]
+    fn run_sh_and_run_sh_with_stdin_handle_stdout_stderr_and_exit_codes() {
+        let out = run_sh("echo hello; echo warn >&2").unwrap();
+        assert!(out.contains("hello"));
+        assert!(out.contains("[stderr]"));
+        assert!(out.contains("warn"));
+        assert!(run_sh("echo oops >&2; exit 4").is_err());
+
+        let piped = run_sh_with_stdin("cat", "secret-stdin-value").unwrap();
+        assert_eq!(piped, "secret-stdin-value");
+        assert!(run_sh_with_stdin("cat >/dev/null; exit 7", "x").is_err());
+    }
 }

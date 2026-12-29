@@ -451,4 +451,94 @@ mod tests {
         assert_eq!(summary.warnings, 1);
         assert_eq!(summary.overall_status, HealthStatus::Warning);
     }
+
+    #[tokio::test]
+    async fn test_autocheck_engine_selective_registration_and_run_check() {
+        let mut config = AutoCheckConfig::default();
+        config.enabled_checks = vec!["disk_space".to_string()];
+        config.disk_warning_threshold = 0.0;
+        config.disk_critical_threshold = 0.0;
+        let mut engine = AutoCheckEngine::new(config);
+        assert_eq!(engine.checks.len(), 1);
+
+        let ctx = create_test_context();
+        let res = engine.run_check("disk_space", &ctx).await.unwrap();
+        assert_eq!(res.check_name, "disk_space");
+        assert_eq!(res.status, HealthStatus::Healthy);
+
+        assert!(engine.run_check("does_not_exist", &ctx).await.is_err());
+
+        let all = engine.run_all_checks(&ctx).await.unwrap();
+        assert_eq!(all.len(), 1);
+
+        // apply_remediation errors when result has no remediation
+        assert!(engine.apply_remediation(&res, true).await.is_err());
+
+        // apply_remediation succeeds for SuggestCleanup
+        let mut with_rem = res.clone();
+        with_rem.remediation = Some(RemediationAction::SuggestCleanup {
+            drive: "/".to_string(),
+        });
+        let rem_res = engine.apply_remediation(&with_rem, false).await.unwrap();
+        assert!(matches!(rem_res, RemediationResult::Success { .. }));
+    }
+
+    #[test]
+    fn test_health_summary_status_precedence_and_remediation_count() {
+        let make = |name: &str, status: HealthStatus, rem: Option<RemediationAction>| CheckResult {
+            check_name: name.to_string(),
+            category: CheckCategory::Resource,
+            status,
+            message: "msg".to_string(),
+            details: serde_json::json!({}),
+            remediation: rem,
+            confidence: 1.0,
+            timestamp: SystemTime::now(),
+            execution_time_ms: 1,
+        };
+
+        assert_eq!(
+            AutoCheckEngine::get_health_summary(&[]).overall_status,
+            HealthStatus::Healthy
+        );
+        assert_eq!(
+            AutoCheckEngine::get_health_summary(&[make("i", HealthStatus::Info, None)]).overall_status,
+            HealthStatus::Info
+        );
+
+        let mixed = vec![
+            make("h", HealthStatus::Healthy, None),
+            make("i", HealthStatus::Info, None),
+            make(
+                "w",
+                HealthStatus::Warning,
+                Some(RemediationAction::SuggestCleanup {
+                    drive: "/".to_string(),
+                }),
+            ),
+            make(
+                "c",
+                HealthStatus::Critical,
+                Some(RemediationAction::EnableDefender),
+            ),
+        ];
+        let summary = AutoCheckEngine::get_health_summary(&mixed);
+        assert_eq!(summary.total_checks, 4);
+        assert_eq!(summary.healthy, 1);
+        assert_eq!(summary.info, 1);
+        assert_eq!(summary.warnings, 1);
+        assert_eq!(summary.critical, 1);
+        assert_eq!(summary.overall_status, HealthStatus::Critical);
+        assert_eq!(summary.issues_requiring_attention.len(), 2);
+        assert_eq!(summary.remediations_available, 2);
+    }
+
+    #[test]
+    fn test_check_context_disk_and_history_accessors() {
+        let ctx = create_test_context();
+        let disks = ctx.get_latest_disk_metrics().unwrap();
+        assert!(!disks.is_empty());
+        let hist = ctx.get_metrics_history(Duration::from_secs(60)).unwrap();
+        assert!(hist.cpu_usage.is_empty());
+    }
 }

@@ -160,3 +160,134 @@ impl Config {
         self.keep_alive_interval_secs = 15;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_values_are_safe_and_deny_by_default() {
+        let cfg = Config::default();
+        assert_eq!(cfg.collection_interval, 30);
+        assert_eq!(cfg.telemetry_page_interval_ms, 1000);
+        assert!(cfg.hbus_shm_path.is_none());
+        assert_eq!(cfg.hbus_vsock_cid, HBUS_HOST_VSOCK_CID);
+        assert_eq!(cfg.hbus_vsock_port, HBUS_DEFAULT_VSOCK_PORT);
+        assert_eq!(cfg.hbus_initial_session_epoch, 1);
+        assert_eq!(
+            cfg.hbus_granted_caps,
+            HBUS_CAP_CONTROL | HBUS_CAP_INTROSPECT | HBUS_CAP_SYS_EXEC | HBUS_CAP_QUIESCE
+        );
+        assert_eq!(cfg.hbus_initial_credits, 256);
+        assert!(!cfg.require_transport);
+        assert!(!cfg.port_hint_enabled);
+        assert_eq!(cfg.port_hint_min_port, 3000);
+        assert_eq!(cfg.port_hint_max_port, 9999);
+        assert_eq!(cfg.port_hint_allowed_uid, 1000);
+        assert_eq!(cfg.log_level, "info");
+        assert_eq!(cfg.service_name, "infiniservice");
+        assert_eq!(cfg.min_backoff_secs, 2);
+        assert_eq!(cfg.max_backoff_secs, 60);
+        assert_eq!(cfg.read_timeout_ms, 200);
+        assert_eq!(cfg.keep_alive_interval_secs, 30);
+    }
+
+    #[test]
+    fn load_returns_valid_default_config() {
+        let cfg = Config::load().expect("Config::load should succeed");
+        assert_eq!(cfg.collection_interval, 30);
+        assert_eq!(cfg.hbus_vsock_port, HBUS_DEFAULT_VSOCK_PORT);
+    }
+
+    #[test]
+    fn validate_and_fix_clamps_all_out_of_range_fields() {
+        let mut cfg = Config {
+            collection_interval: 0,
+            telemetry_page_interval_ms: 10,
+            hbus_shm_path: Some(PathBuf::from("/dev/helios_shm0")),
+            hbus_vsock_cid: 2,
+            hbus_vsock_port: 0,
+            hbus_initial_session_epoch: 0,
+            hbus_granted_caps: 0,
+            hbus_initial_credits: 0,
+            require_transport: true,
+            port_hint_enabled: true,
+            port_hint_min_port: 9000,
+            port_hint_max_port: 3000,
+            port_hint_allowed_uid: 1001,
+            log_level: "debug".to_string(),
+            service_name: "agent".to_string(),
+            min_backoff_secs: 0,
+            max_backoff_secs: 0,
+            read_timeout_ms: 5,
+            keep_alive_interval_secs: 1,
+        };
+
+        cfg.validate_and_fix();
+
+        assert_eq!(cfg.collection_interval, 30);
+        assert_eq!(cfg.telemetry_page_interval_ms, 50);
+        assert_eq!(cfg.hbus_initial_session_epoch, 1);
+        assert_eq!(cfg.hbus_vsock_port, HBUS_DEFAULT_VSOCK_PORT);
+        assert_eq!(cfg.hbus_initial_credits, 64);
+        assert_eq!(cfg.min_backoff_secs, 1);
+        assert_eq!(cfg.max_backoff_secs, 1);
+        assert_eq!(cfg.read_timeout_ms, 20);
+        assert_eq!(cfg.keep_alive_interval_secs, 5);
+        assert_eq!(cfg.port_hint_min_port, 3000);
+        assert_eq!(cfg.port_hint_max_port, 9000);
+
+        // Upper clamp on read_timeout_ms and max_backoff < min_backoff
+        cfg.read_timeout_ms = 99_999;
+        cfg.min_backoff_secs = 20;
+        cfg.max_backoff_secs = 5;
+        cfg.validate_and_fix();
+        assert_eq!(cfg.read_timeout_ms, 5000);
+        assert_eq!(cfg.max_backoff_secs, 20);
+    }
+
+    #[test]
+    fn to_transport_config_propagates_fields_and_epoch() {
+        let mut cfg = Config::default();
+        cfg.hbus_shm_path = Some(PathBuf::from("/tmp/test-shm"));
+        cfg.hbus_vsock_cid = 3;
+        cfg.hbus_vsock_port = 5555;
+        cfg.hbus_initial_session_epoch = 7;
+        cfg.hbus_granted_caps = HBUS_CAP_CONTROL;
+        cfg.hbus_initial_credits = 128;
+        cfg.read_timeout_ms = 350;
+
+        let tc = cfg.to_transport_config();
+        assert_eq!(tc.shm_path_override, Some(PathBuf::from("/tmp/test-shm")));
+        assert_eq!(tc.vsock_cid, 3);
+        assert_eq!(tc.vsock_port, 5555);
+        assert_eq!(tc.initial_session_epoch, 7);
+        assert_eq!(tc.granted_caps, HBUS_CAP_CONTROL);
+        assert_eq!(tc.initial_credits, 128);
+        assert_eq!(tc.read_timeout_ms, 350);
+        assert_eq!(tc.layout.session_epoch, 7);
+    }
+
+    #[test]
+    fn apply_development_mode_sets_shorter_intervals() {
+        let mut cfg = Config::default();
+        cfg.apply_development_mode();
+        assert_eq!(cfg.min_backoff_secs, 1);
+        assert_eq!(cfg.max_backoff_secs, 10);
+        assert_eq!(cfg.read_timeout_ms, 100);
+        assert_eq!(cfg.keep_alive_interval_secs, 15);
+    }
+
+    #[test]
+    fn config_serde_json_round_trip() {
+        let mut cfg = Config::default();
+        cfg.hbus_shm_path = Some(PathBuf::from("/dev/infinibay_bus"));
+        cfg.require_transport = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.hbus_shm_path, cfg.hbus_shm_path);
+        assert_eq!(parsed.require_transport, cfg.require_transport);
+        assert_eq!(parsed.hbus_vsock_port, cfg.hbus_vsock_port);
+        assert_eq!(parsed.hbus_granted_caps, cfg.hbus_granted_caps);
+    }
+}

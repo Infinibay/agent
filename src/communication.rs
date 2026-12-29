@@ -592,4 +592,193 @@ mod tests {
         let parsed: CommandResponse = serde_json::from_slice(&wire).unwrap();
         assert!(parsed.stderr.contains("stderr truncated"));
     }
+
+    #[test]
+    fn handshake_and_error_message_helpers() {
+        let hello = HandshakeMessage::new(
+            "vm-42".to_string(),
+            "linux".to_string(),
+            TransportMode::PcieShm,
+            3,
+            HBUS_CAP_CONTROL,
+        );
+        assert_eq!(hello.vm_id, "vm-42");
+        assert_eq!(hello.transport_mode, "pcie-shm");
+        assert_eq!(hello.protocol_version, HBUS_VERSION);
+        assert_eq!(hello.session_epoch, 3);
+
+        let err = ErrorMessage::new("boom".to_string(), "chan:0:op:1".to_string());
+        assert_eq!(err.error, "boom");
+        assert_eq!(err.context, "chan:0:op:1");
+        assert!(err.timestamp_ns > 0);
+    }
+
+    #[test]
+    fn communicator_disconnected_errors_cleanly() {
+        let mut comm = HyperBusCommunicator::new(
+            "vm-1".to_string(),
+            HyperBusTransportConfig::default(),
+            PortHintRegistry::disabled(),
+        );
+        assert_eq!(comm.vm_id(), "vm-1");
+        assert!(!comm.is_connected());
+        assert!(comm.transport_mode().is_none());
+        assert!(comm.send_handshake().is_err());
+        assert!(comm.send_heartbeat().is_err());
+        assert!(comm.recv_frame().is_err());
+        assert!(comm.send_error(1, HBUS_CHAN_CONTROL, CTRL_OP_HELLO, "err").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn communicator_full_rpc_lifecycle_over_unix_stream() {
+        use crate::collector::*;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        guest_sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+
+        let mut host = BinaryStream::Unix(host_sock);
+        let caps = HBUS_CAP_CONTROL | HBUS_CAP_INTROSPECT | HBUS_CAP_SYS_EXEC;
+        let transport = HyperBusTransport::from_binary_stream(
+            BinaryStream::Unix(guest_sock),
+            2,
+            caps,
+            32,
+            "test_stream",
+        );
+
+        let mut comm = HyperBusCommunicator::new(
+            "vm-comm".to_string(),
+            HyperBusTransportConfig::default(),
+            PortHintRegistry::disabled(),
+        );
+        comm.attach_transport(transport);
+        assert!(comm.is_connected());
+        assert_eq!(comm.transport_mode(), Some(TransportMode::VsockFallback));
+        assert_eq!(comm.session_epoch(), 2);
+
+        let mut host_credits = 100u64;
+
+        // Handshake
+        comm.send_handshake().unwrap();
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.channel_id, HBUS_CHAN_CONTROL);
+        assert_eq!(f.header.opcode, CTRL_OP_HELLO);
+        let hs: HandshakeMessage = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(hs.vm_id, "vm-comm");
+
+        // Heartbeat
+        comm.send_heartbeat().unwrap();
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.opcode, CTRL_OP_HEARTBEAT);
+        let hb: KeepAliveMessage = serde_json::from_slice(&f.payload).unwrap();
+        assert_eq!(hb.sequence_number, 1);
+
+        // Publish telemetry + full RPC
+        let sys_info = SystemInfo {
+            timestamp: 1234,
+            metrics: SystemMetrics {
+                cpu: CpuMetrics { usage_percent: 25.0, cores_usage: vec![25.0], temperature: None },
+                memory: MemoryMetrics { total_kb: 4096, used_kb: 2048, available_kb: 2048, swap_total_kb: None, swap_used_kb: None },
+                disk: DiskMetrics {
+                    usage_stats: vec![DiskUsage { mount_point: "/".to_string(), total_gb: 10.0, used_gb: 4.0, available_gb: 6.0, filesystem: "ext4".to_string() }],
+                    io_stats: DiskIO { read_bytes_per_sec: 0, write_bytes_per_sec: 0, read_ops_per_sec: 0, write_ops_per_sec: 0, io_utilization_percent: 0.0 },
+                },
+                network: NetworkMetrics {
+                    interfaces: vec![NetworkInterface {
+                        name: "eth0".to_string(),
+                        bytes_received: 0,
+                        bytes_sent: 0,
+                        packets_received: 0,
+                        packets_sent: 0,
+                        errors_in: 0,
+                        errors_out: 0,
+                        ip_addresses: vec!["127.0.0.1".to_string(), "10.0.2.15".to_string()],
+                        is_up: true,
+                    }],
+                },
+                system: SystemInfoMetrics {
+                    uptime_seconds: 60,
+                    name: "Linux".to_string(),
+                    os_version: "1".to_string(),
+                    kernel_version: "6.0".to_string(),
+                    hostname: "vm".to_string(),
+                    load_average: None,
+                },
+                processes: vec![],
+                ports: vec![PortInfo {
+                    port: 22,
+                    protocol: "TCP".to_string(),
+                    state: "LISTEN".to_string(),
+                    process_id: None,
+                    process_name: None,
+                    is_listening: true,
+                }],
+                windows_services: vec![],
+            },
+        };
+        let seq = comm.publish_system_telemetry(&sys_info, true).unwrap();
+        assert_eq!(seq, 2);
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.channel_id, HBUS_CHAN_INTROSPECTION);
+        assert_eq!(f.header.opcode, INTRO_OP_TELEMETRY_FULL);
+
+        // Command response (success + error flag)
+        let ok_resp = crate::commands::create_response(
+            "id-1".to_string(),
+            true,
+            "ok".to_string(),
+            String::new(),
+            Some(0),
+            "safe",
+            Duration::from_millis(1),
+            None,
+        );
+        comm.send_command_response(55, &ok_resp).unwrap();
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.flags, HBUS_FLAG_RESPONSE);
+
+        // Window geometry publish
+        let wg = WindowGeometrySnapshot {
+            screen_width: 1920,
+            screen_height: 1080,
+            reliable: true,
+            source: "x11".to_string(),
+            captured_at_ns: 100,
+            rects: vec![],
+            icons: std::collections::HashMap::new(),
+        };
+        comm.publish_window_geometry(&wg).unwrap();
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.opcode, INTRO_OP_WINDOW_GEOMETRY);
+
+        // Error frame
+        comm.send_error(99, HBUS_CHAN_CONTROL, CTRL_OP_HELLO, "bad").unwrap();
+        let f = host.read_frame_validated(2, caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(f.header.flags, HBUS_FLAG_RESPONSE | HBUS_FLAG_ERROR);
+
+        comm.disconnect();
+        assert!(!comm.is_connected());
+    }
+
+    #[test]
+    fn serialize_bounded_drops_large_data_field_if_needed() {
+        let resp = crate::commands::create_response(
+            "cmd-big-data".to_string(),
+            true,
+            "short".to_string(),
+            String::new(),
+            Some(0),
+            "safe",
+            Duration::from_millis(1),
+            Some(serde_json::json!({ "blob": "x".repeat(10_000) })),
+        );
+        let wire = serialize_bounded_command_response(&resp, 1024).unwrap();
+        assert!(wire.len() <= 1024);
+        let parsed: CommandResponse = serde_json::from_slice(&wire).unwrap();
+        assert!(parsed.data.is_none());
+    }
 }

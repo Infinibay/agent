@@ -1680,7 +1680,12 @@ impl DataCollector {
         {
             let total_interfaces = interface_ips.len();
             let up_interfaces_with_ips = interface_ips.iter()
-                .filter(|(key, ips)| !ips.is_empty() && self.is_interface_up_by_key(key))
+                .filter(|(key, ips)| {
+                    !ips.is_empty()
+                        && self
+                            .is_interface_up_by_key_without_ip_fallback(key)
+                            .unwrap_or(true)
+                })
                 .count();
 
             info!("IP collection completed: {} total interfaces, {} UP interfaces with IPs",
@@ -1814,7 +1819,12 @@ impl DataCollector {
 
         let total_interfaces = interface_ips.len();
         let up_interfaces_with_ips = interface_ips.iter()
-            .filter(|(key, ips)| !ips.is_empty() && self.is_interface_up_by_key(key))
+            .filter(|(key, ips)| {
+                !ips.is_empty()
+                    && self
+                        .is_interface_up_by_key_without_ip_fallback(key)
+                        .unwrap_or(true)
+            })
             .count();
 
         info!("InterfaceKey IP collection completed: {} total interfaces, {} UP interfaces with IPs",
@@ -2572,15 +2582,16 @@ impl DataCollector {
             .unwrap_or(false)
     }
 
-    /// Check if a network interface is up using InterfaceKey
-    fn is_interface_up_by_key(&self, interface_key: &InterfaceKey) -> bool {
+    /// Check if a network interface is up using InterfaceKey without re-entering IP collection.
+    /// Returns `Some(bool)` when the OS definitively reports interface state, or `None` if unknown.
+    fn is_interface_up_by_key_without_ip_fallback(&self, interface_key: &InterfaceKey) -> Option<bool> {
         // First check if interface has network activity (most reliable indicator)
         let has_activity = self.interface_has_network_activity_by_key(interface_key);
 
         // If interface has activity, consider it UP regardless of other indicators
         if has_activity {
             debug!("Interface {} considered UP due to network activity", interface_key.display_name());
-            return true;
+            return Some(true);
         }
 
         #[cfg(target_os = "windows")]
@@ -2603,7 +2614,7 @@ impl DataCollector {
                         debug!("Interface {} (Index: {}) PowerShell status: {} ({})",
                                interface_key.display_name(), interface_index, status,
                                if is_up { "UP" } else { "DOWN" });
-                        return is_up;
+                        return Some(is_up);
                     }
                 }
             }
@@ -2622,7 +2633,7 @@ impl DataCollector {
                     let is_up = status == "up" || status == "connected";
                     debug!("Interface {} PowerShell status: {} ({})",
                            interface_key.display_name(), status, if is_up { "UP" } else { "DOWN" });
-                    return is_up;
+                    return Some(is_up);
                 }
             }
 
@@ -2637,20 +2648,29 @@ impl DataCollector {
                     let is_connected = output_str.contains("Connected") || output_str.contains("Enabled");
                     debug!("Interface {} netsh status: {}", interface_key.display_name(),
                            if is_connected { "Connected" } else { "Disconnected" });
-                    return is_connected;
+                    return Some(is_connected);
                 }
             }
 
             debug!("Failed to determine status for interface {}", interface_key.display_name());
         }
 
-        // If we can't determine status, check for IP addresses as fallback
         #[cfg(target_os = "linux")]
         {
-            // For Linux, fall back to name-based checking first
-            if self.is_interface_up(interface_key.display_name()) {
-                return true;
-            }
+            // On Linux, `is_interface_up` reads `/sys/class/net/{name}` directly and never
+            // recurses into `collect_interface_ips*`. Return its exact verdict so DOWN interfaces
+            // with assigned IPs (e.g. idle docker bridges) are not misreported or recursed on.
+            return Some(self.is_interface_up(interface_key.display_name()));
+        }
+
+        #[allow(unreachable_code)]
+        None
+    }
+
+    /// Check if a network interface is up using InterfaceKey
+    fn is_interface_up_by_key(&self, interface_key: &InterfaceKey) -> bool {
+        if let Some(known) = self.is_interface_up_by_key_without_ip_fallback(interface_key) {
+            return known;
         }
 
         let has_ips = self.interface_has_ip_addresses_by_key(interface_key);
@@ -3282,5 +3302,46 @@ mod tests {
         // Should still serialize successfully even with empty/zero values
         let json = serde_json::to_string(&empty_metrics).expect("Should serialize empty metrics");
         let _deserialized: SystemMetrics = serde_json::from_str(&json).expect("Should deserialize empty metrics");
+    }
+
+    #[test]
+    fn test_interface_key_matching_and_mask_ip() {
+        let a = InterfaceKey::new(
+            "Ethernet 0".to_string(),
+            Some("{GUID-1}".to_string()),
+            Some("AA:BB:CC:DD:EE:FF".to_string()),
+            Some(5),
+        );
+        let same_guid = InterfaceKey::new("Other".to_string(), Some("{GUID-1}".to_string()), None, None);
+        assert_eq!(a.matches(&same_guid), 1000);
+        assert!(a.has_stable_identifiers());
+        assert_eq!(a.display_name(), "Ethernet 0");
+        assert_eq!(format!("{}", a), "Ethernet 0");
+
+        let same_mac_idx = InterfaceKey::new(
+            "Other".to_string(),
+            None,
+            Some("AA:BB:CC:DD:EE:FF".to_string()),
+            Some(5),
+        );
+        assert_eq!(a.matches(&same_mac_idx), 900);
+
+        let same_idx = InterfaceKey::new("Other".to_string(), None, None, Some(5));
+        assert_eq!(a.matches(&same_idx), 300);
+
+        let name_only = InterfaceKey::new("ethernet-0".to_string(), None, None, None);
+        assert!(!name_only.has_stable_identifiers());
+        assert_eq!(a.matches(&name_only), 100);
+
+        assert_eq!(mask_ip("192.168.1.42"), "192.xxx.xxx.42");
+        assert!(mask_ip("2001:db8::1").contains("xxxx"));
+    }
+
+    #[test]
+    fn test_is_interface_up_by_key_never_recurses_on_down_interface() {
+        let collector = DataCollector::new().expect("collector init");
+        let nonexistent = InterfaceKey::new("infinibay_nonexistent_if0".to_string(), None, None, None);
+        // Must return cleanly without overflowing the stack (regression test for mutual recursion bug)
+        assert!(!collector.is_interface_up_by_key(&nonexistent));
     }
 }

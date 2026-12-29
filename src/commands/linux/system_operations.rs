@@ -128,6 +128,25 @@ impl LinuxSystemOperations {
         packages
     }
 
+    /// Parse `pacman -Q` output (`<name> <version>` per line)
+    fn parse_pacman_list(&self, output: &str) -> Vec<Value> {
+        let mut packages = Vec::new();
+
+        for line in output.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+                packages.push(json!({
+                    "name": name,
+                    "version": version,
+                    "description": "",
+                    "installed": true
+                }));
+            }
+        }
+
+        packages
+    }
+
     /// Parse apt-cache search output
     fn parse_apt_search(&self, output: &str) -> Vec<Value> {
         let mut packages = Vec::new();
@@ -754,7 +773,7 @@ impl SystemOperations for LinuxSystemOperations {
             .os_info
             .available_package_managers
             .iter()
-            .any(|p| matches!(p, PackageManager::Yum | PackageManager::Dnf))
+            .any(|p| matches!(p, PackageManager::Yum | PackageManager::Dnf | PackageManager::Zypper))
         {
             let output = Command::new("rpm")
                 .args(&["-qa", "--queryformat", "%{NAME}|%{VERSION}|%{SUMMARY}\n"])
@@ -762,6 +781,17 @@ impl SystemOperations for LinuxSystemOperations {
                 .context("Failed to list packages")?;
             let stdout = String::from_utf8_lossy(&output.stdout);
             self.parse_rpm_list(&stdout)
+        } else if self
+            .os_info
+            .available_package_managers
+            .contains(&PackageManager::Pacman)
+        {
+            let output = Command::new("pacman")
+                .args(&["-Q"])
+                .output()
+                .context("Failed to list packages")?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            self.parse_pacman_list(&stdout)
         } else {
             return Err(anyhow!("No supported package manager found"));
         };
@@ -1486,5 +1516,46 @@ mod tests {
         assert_eq!(packages.len(), 2);
         assert_eq!(packages[0]["name"], "vim");
         assert_eq!(packages[0]["description"], "Vi IMproved");
+    }
+
+    #[test]
+    fn test_parse_rpm_list_and_pacman_list_and_yum_search() {
+        let ops = LinuxSystemOperations::new();
+
+        let rpm_out = "bash|5.2.26|The GNU Bourne Again shell\ncurl|8.6.0|Transfer data\nmalformed_line\n";
+        let rpm_pkgs = ops.parse_rpm_list(rpm_out);
+        assert_eq!(rpm_pkgs.len(), 2);
+        assert_eq!(rpm_pkgs[0]["name"], "bash");
+        assert_eq!(rpm_pkgs[0]["version"], "5.2.26");
+        assert_eq!(rpm_pkgs[1]["description"], "Transfer data");
+
+        let pac_out = "linux 6.12.1-1\nbash 5.2.037-1\n\nsingle_token\n";
+        let pac_pkgs = ops.parse_pacman_list(pac_out);
+        assert_eq!(pac_pkgs.len(), 2);
+        assert_eq!(pac_pkgs[0]["name"], "linux");
+        assert_eq!(pac_pkgs[0]["version"], "6.12.1-1");
+        assert_eq!(pac_pkgs[1]["name"], "bash");
+
+        let yum_out = "==== Name Exactly Matched: vim ====\nvim-enhanced.x86_64 : A version of the VIM editor\n\ncurl.x86_64 : A utility for getting files\n";
+        let yum_pkgs = ops.parse_yum_search(yum_out);
+        assert_eq!(yum_pkgs.len(), 2);
+        assert_eq!(yum_pkgs[0]["name"], "vim-enhanced");
+        assert_eq!(yum_pkgs[1]["name"], "curl");
+    }
+
+    #[test]
+    fn test_parse_dpkg_list_skips_headers_and_removed_packages() {
+        let ops = LinuxSystemOperations::new();
+        let output = "\
+Desired=Unknown/Install/Remove/Purge/Hold
+| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend
++++-==============-============-============-=================================
+rc  oldpkg         1.0-1        amd64        Removed package with config
+ii  openssl        3.0.2-1      amd64        Secure Sockets Layer toolkit
+";
+        let pkgs = ops.parse_dpkg_list(output);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0]["name"], "openssl");
+        assert_eq!(pkgs[0]["version"], "3.0.2-1");
     }
 }

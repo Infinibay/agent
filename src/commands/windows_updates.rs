@@ -660,4 +660,35 @@ mod tests {
         assert!(json.contains("Test Update"));
         assert!(json.contains("Important"));
     }
+
+    #[test]
+    fn test_update_status_round_trip() {
+        let status = UpdateStatus {
+            pending_updates: vec![PendingUpdate {
+                title: "Cumulative Update".to_string(),
+                severity: "Critical".to_string(),
+                size_mb: 250,
+                categories: vec!["Security Updates".to_string()],
+                kb_article_ids: vec!["KB5034441".to_string()],
+            }],
+            installed_updates: vec![],
+            last_check: SystemTime::now(),
+            update_agent_version: Some("10.0.22621.1".to_string()),
+            automatic_updates_enabled: true,
+            reboot_required: true,
+            reboot_required_since: Some("2026-01-01T00:00:00Z".to_string()),
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        let parsed: UpdateStatus = serde_json::from_str(&json).unwrap();
+        assert!(parsed.reboot_required);
+        assert!(parsed.automatic_updates_enabled);
+        assert_eq!(parsed.pending_updates.len(), 1);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn test_non_windows_stubs_return_platform_error() {
+        assert!(check_windows_updates().await.is_err());
+        assert!(get_update_history(7).await.is_err());
+    }
 }

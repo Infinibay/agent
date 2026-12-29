@@ -14,6 +14,88 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+fn build_cleanup_steps(
+    distro: &LinuxDistro,
+    cleanup_level: CleanupLevel,
+    sanitize_user_data: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let mut steps: Vec<(&'static str, &'static str)> = vec![
+        (
+            "cloud-init clean",
+            "command -v cloud-init >/dev/null 2>&1 && cloud-init clean --logs --seed || true",
+        ),
+        (
+            "Truncate /var/log",
+            "find /var/log -type f \\( -name '*.log' -o -name '*.gz' -o -name '*.old' -o -name '*.[0-9]' \\) \
+             -exec truncate -s 0 {} \\; 2>/dev/null; \
+             journalctl --rotate >/dev/null 2>&1 || true; \
+             journalctl --vacuum-time=1s >/dev/null 2>&1 || true; \
+             rm -rf /var/log/journal/*/*.journal 2>/dev/null || true",
+        ),
+        (
+            "Regenerate machine-id on next boot",
+            "truncate -s 0 /etc/machine-id 2>/dev/null || rm -f /etc/machine-id; \
+             rm -f /var/lib/dbus/machine-id",
+        ),
+        ("Remove SSH host keys", "rm -f /etc/ssh/ssh_host_*"),
+        (
+            "Clear shell history",
+            "shred -u /root/.bash_history 2>/dev/null || rm -f /root/.bash_history; \
+             for h in /home/*/.bash_history; do [ -f \"$h\" ] && shred -u \"$h\" 2>/dev/null || rm -f \"$h\"; done; \
+             history -c 2>/dev/null || true",
+        ),
+    ];
+
+    if matches!(cleanup_level, CleanupLevel::Standard | CleanupLevel::Deep) {
+        steps.push((
+            "Reset NetworkManager connections",
+            "rm -f /etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true; \
+             rm -f /etc/netplan/50-cloud-init.yaml 2>/dev/null || true",
+        ));
+        steps.push((
+            "Clear DHCP leases",
+            "rm -f /var/lib/dhcp/*.leases /var/lib/NetworkManager/*.lease 2>/dev/null || true",
+        ));
+    }
+
+    match distro {
+        LinuxDistro::Ubuntu | LinuxDistro::Debian => {
+            steps.push((
+                "apt clean",
+                "apt-get clean 2>/dev/null || true; \
+                 rm -rf /var/lib/apt/lists/* 2>/dev/null || true",
+            ));
+        }
+        LinuxDistro::Fedora | LinuxDistro::RedHat | LinuxDistro::CentOS => {
+            steps.push((
+                "dnf clean all + SELinux autorelabel",
+                "(dnf clean all 2>/dev/null || yum clean all 2>/dev/null || true); \
+                 touch /.autorelabel",
+            ));
+        }
+        _ => {}
+    }
+
+    if matches!(cleanup_level, CleanupLevel::Deep) {
+        steps.push((
+            "Zero free space (deep)",
+            "command -v fstrim >/dev/null 2>&1 && fstrim -a 2>/dev/null || true",
+        ));
+    }
+
+    if sanitize_user_data {
+        steps.push((
+            "Delete non-system users and their home directories",
+            "awk -F: '$3>=1000 && $1!=\"nobody\" {print $1}' /etc/passwd | while read u; do \
+               userdel -rf \"$u\" 2>/dev/null || true; \
+             done; \
+             rm -rf /home/* 2>/dev/null || true",
+        ));
+    }
+
+    steps
+}
+
 pub async fn prepare(
     distro: &LinuxDistro,
     cleanup_level: CleanupLevel,
@@ -23,110 +105,31 @@ pub async fn prepare(
     let mut log = String::new();
     let mut warnings = String::new();
 
-    macro_rules! step {
-        ($label:expr, $cmd:expr) => {{
-            let label: &str = $label;
-            let cmd: &str = $cmd;
-            info!("[golden-image] step: {}", label);
-            log.push_str(&format!("\n=== {} ===\n", label));
-            match run_sh(cmd) {
-                Ok(out) => log.push_str(&out),
-                Err(e) => {
-                    let msg = format!("[warn] {}: {}\n", label, e);
-                    warn!("{}", msg.trim());
-                    warnings.push_str(&msg);
-                }
+    for (label, cmd) in build_cleanup_steps(distro, cleanup_level, sanitize_user_data) {
+        info!("[golden-image] step: {}", label);
+        log.push_str(&format!("\n=== {} ===\n", label));
+        match run_sh(cmd) {
+            Ok(out) => log.push_str(&out),
+            Err(e) => {
+                let msg = format!("[warn] {}: {}\n", label, e);
+                warn!("{}", msg.trim());
+                warnings.push_str(&msg);
             }
-        }};
-    }
-
-    step!(
-        "cloud-init clean",
-        "command -v cloud-init >/dev/null 2>&1 && cloud-init clean --logs --seed || true"
-    );
-
-    step!(
-        "Truncate /var/log",
-        "find /var/log -type f \\( -name '*.log' -o -name '*.gz' -o -name '*.old' -o -name '*.[0-9]' \\) \
-         -exec truncate -s 0 {} \\; 2>/dev/null; \
-         journalctl --rotate >/dev/null 2>&1 || true; \
-         journalctl --vacuum-time=1s >/dev/null 2>&1 || true; \
-         rm -rf /var/log/journal/*/*.journal 2>/dev/null || true"
-    );
-
-    step!(
-        "Regenerate machine-id on next boot",
-        "truncate -s 0 /etc/machine-id 2>/dev/null || rm -f /etc/machine-id; \
-         rm -f /var/lib/dbus/machine-id"
-    );
-
-    step!(
-        "Remove SSH host keys",
-        "rm -f /etc/ssh/ssh_host_*"
-    );
-
-    step!(
-        "Clear shell history",
-        "shred -u /root/.bash_history 2>/dev/null || rm -f /root/.bash_history; \
-         for h in /home/*/.bash_history; do [ -f \"$h\" ] && shred -u \"$h\" 2>/dev/null || rm -f \"$h\"; done; \
-         history -c 2>/dev/null || true"
-    );
-
-    if matches!(cleanup_level, CleanupLevel::Standard | CleanupLevel::Deep) {
-        step!(
-            "Reset NetworkManager connections",
-            "rm -f /etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true; \
-             rm -f /etc/netplan/50-cloud-init.yaml 2>/dev/null || true"
-        );
-
-        step!(
-            "Clear DHCP leases",
-            "rm -f /var/lib/dhcp/*.leases /var/lib/NetworkManager/*.lease 2>/dev/null || true"
-        );
-    }
-
-    // Package-manager cache cleanup varies per distro.
-    match distro {
-        LinuxDistro::Ubuntu | LinuxDistro::Debian => {
-            step!(
-                "apt clean",
-                "apt-get clean 2>/dev/null || true; \
-                 rm -rf /var/lib/apt/lists/* 2>/dev/null || true"
-            );
-        }
-        LinuxDistro::Fedora | LinuxDistro::RedHat | LinuxDistro::CentOS => {
-            step!(
-                "dnf clean all + SELinux autorelabel",
-                "(dnf clean all 2>/dev/null || yum clean all 2>/dev/null || true); \
-                 touch /.autorelabel"
-            );
-        }
-        _ => {
-            log.push_str(&format!(
-                "\n[info] no package-cache cleanup for distro {:?}\n",
-                distro
-            ));
         }
     }
 
-    if matches!(cleanup_level, CleanupLevel::Deep) {
-        step!(
-            "Zero free space (deep)",
-            "command -v fstrim >/dev/null 2>&1 && fstrim -a 2>/dev/null || true"
-        );
-    }
-
-    if sanitize_user_data {
-        // Only deletes users with UID >= 1000 (non-system). Does not
-        // touch root or system accounts. Removes home dirs after userdel
-        // in case some left orphans behind.
-        step!(
-            "Delete non-system users and their home directories",
-            "awk -F: '$3>=1000 && $1!=\"nobody\" {print $1}' /etc/passwd | while read u; do \
-               userdel -rf \"$u\" 2>/dev/null || true; \
-             done; \
-             rm -rf /home/* 2>/dev/null || true"
-        );
+    if !matches!(
+        distro,
+        LinuxDistro::Ubuntu
+            | LinuxDistro::Debian
+            | LinuxDistro::Fedora
+            | LinuxDistro::RedHat
+            | LinuxDistro::CentOS
+    ) {
+        log.push_str(&format!(
+            "\n[info] no package-cache cleanup for distro {:?}\n",
+            distro
+        ));
     }
 
     let data = serde_json::json!({
@@ -204,4 +207,45 @@ fn run_sh(cmd: &str) -> Result<String> {
         combined.push_str(&stderr);
     }
     Ok(combined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_steps_scale_with_level_distro_and_sanitize_flag() {
+        let minimal_ubuntu = build_cleanup_steps(&LinuxDistro::Ubuntu, CleanupLevel::Minimal, false);
+        let labels_min: Vec<&str> = minimal_ubuntu.iter().map(|(l, _)| *l).collect();
+        assert!(labels_min.contains(&"cloud-init clean"));
+        assert!(labels_min.contains(&"apt clean"));
+        assert!(!labels_min.contains(&"Clear DHCP leases"));
+        assert!(!labels_min.contains(&"Zero free space (deep)"));
+        assert!(!labels_min.contains(&"Delete non-system users and their home directories"));
+
+        let deep_fedora = build_cleanup_steps(&LinuxDistro::Fedora, CleanupLevel::Deep, true);
+        let labels_deep: Vec<&str> = deep_fedora.iter().map(|(l, _)| *l).collect();
+        assert!(labels_deep.contains(&"Reset NetworkManager connections"));
+        assert!(labels_deep.contains(&"Clear DHCP leases"));
+        assert!(labels_deep.contains(&"dnf clean all + SELinux autorelabel"));
+        assert!(labels_deep.contains(&"Zero free space (deep)"));
+        assert!(labels_deep.contains(&"Delete non-system users and their home directories"));
+
+        // Non-apt/dnf distro skips package cache step
+        let arch_std = build_cleanup_steps(&LinuxDistro::Arch, CleanupLevel::Standard, false);
+        assert!(!arch_std.iter().any(|(l, _)| l.contains("apt") || l.contains("dnf")));
+    }
+
+    #[test]
+    fn run_sh_captures_success_stderr_and_nonzero_without_erroring() {
+        let ok = run_sh("echo sealed; echo note >&2").unwrap();
+        assert!(ok.contains("sealed"));
+        assert!(ok.contains("[stderr]"));
+        assert!(ok.contains("note"));
+
+        let nonzero = run_sh("echo partial; echo boom >&2; exit 2").unwrap();
+        assert!(nonzero.contains("partial"));
+        assert!(nonzero.contains("[exit 2]"));
+        assert!(nonzero.contains("boom"));
+    }
 }

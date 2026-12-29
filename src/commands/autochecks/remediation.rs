@@ -1189,4 +1189,127 @@ mod tests {
         
         assert!(engine.estimate_duration(&quick_action) < engine.estimate_duration(&slow_action));
     }
+
+    #[test]
+    fn test_approval_risk_and_duration_for_all_actions() {
+        let engine = RemediationEngine::new(false);
+        let actions = vec![
+            (RemediationAction::SuggestCleanup { drive: "/".into() }, false, "low"),
+            (
+                RemediationAction::CleanupDisk {
+                    drive: "/".into(),
+                    estimated_recovery_gb: 2.0,
+                },
+                false,
+                "low",
+            ),
+            (RemediationAction::UpdateDefenderSignatures, false, "low"),
+            (
+                RemediationAction::RunDefenderScan {
+                    scan_type: DefenderScanType::Quick,
+                },
+                false,
+                "low",
+            ),
+            (RemediationAction::EnableDefender, true, "medium"),
+            (
+                RemediationAction::UpdateApplications {
+                    applications: vec!["vim".into()],
+                },
+                true,
+                "medium",
+            ),
+            (
+                RemediationAction::EnableFirewall {
+                    firewall_type: "ufw".into(),
+                },
+                true,
+                "medium",
+            ),
+            (
+                RemediationAction::RestartService {
+                    service_name: "nginx".into(),
+                    reason: "hung".into(),
+                },
+                true,
+                "high",
+            ),
+            (
+                RemediationAction::InstallSecurityUpdates {
+                    update_count: 3,
+                    critical_count: 1,
+                },
+                true,
+                "high",
+            ),
+            (
+                RemediationAction::OptimizeResources {
+                    recommendations: vec![],
+                },
+                true,
+                "critical",
+            ),
+        ];
+
+        for (action, expect_approval, expect_risk) in actions {
+            assert_eq!(engine.requires_approval(&action), expect_approval);
+            let risk_str = match engine.assess_risk(&action) {
+                RiskLevel::Low => "low",
+                RiskLevel::Medium => "medium",
+                RiskLevel::High => "high",
+                RiskLevel::Critical => "critical",
+            };
+            assert_eq!(risk_str, expect_risk);
+            let _ = engine.estimate_duration(&action);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_remediation_approval_gate_and_checkpoints() {
+        let mut engine = RemediationEngine::new(false);
+
+        // Medium/High risk without auto_approve returns PendingApproval
+        let pending = engine
+            .apply_remediation(
+                RemediationAction::RestartService {
+                    service_name: "nginx".into(),
+                    reason: "test".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(pending, RemediationResult::PendingApproval { .. }));
+        assert!(engine.execution_history.is_empty());
+
+        // Low risk SuggestCleanup executes and records history
+        let ok = engine
+            .apply_remediation(
+                RemediationAction::SuggestCleanup { drive: "/".into() },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(ok, RemediationResult::Success { .. }));
+        assert_eq!(engine.execution_history.len(), 1);
+        assert!(engine.rollback_points.is_empty());
+
+        // Checkpoint create + rollback + missing rollback error
+        let cp = engine
+            .create_checkpoint(&RemediationAction::EnableDefender)
+            .await
+            .unwrap();
+        assert_eq!(engine.rollback_points.len(), 1);
+        engine.rollback(cp.clone()).await.unwrap();
+        assert!(engine.rollback_points.is_empty());
+        assert!(engine.rollback(cp).await.is_err());
+
+        // Linux firewall manual / unsupported branches
+        #[cfg(target_os = "linux")]
+        {
+            let ipt = engine.enable_firewall("iptables").await.unwrap();
+            assert_eq!(ipt["status"], "manual_action_required");
+            assert!(engine.enable_firewall("nonexistent-fw").await.is_err());
+        }
+    }
 }

@@ -584,14 +584,14 @@ mod safe_executor_integration {
 
         let request = SafeCommandRequest {
             id: "test-apps-001".to_string(),
-            command_type: SafeCommandType::GetInstalledApplications,
+            command_type: SafeCommandType::PackageList,
             params: None,
             timeout: Some(120),
         };
 
         let response = executor.execute(request).await;
 
-        assert!(response.is_ok(), "GetInstalledApplications should execute");
+        assert!(response.is_ok(), "PackageList should execute");
 
         let cmd_response = response.unwrap();
         assert_eq!(cmd_response.id, "test-apps-001");

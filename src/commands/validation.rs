@@ -120,4 +120,23 @@ mod tests {
             assert!(validate_search_query(evil).is_err(), "should reject {:?}", evil);
         }
     }
+
+    #[test]
+    fn entity_package_domain_and_account_edge_cases() {
+        assert!(validate_entity_name("pkg+extra@1:2.3-rc_1", "pkg").is_ok());
+        assert!(validate_entity_name("pkg\0evil", "pkg").is_err());
+        assert!(validate_entity_name("pkg space", "pkg").is_err());
+
+        assert!(validate_package_name("a".repeat(256).as_str()).is_ok());
+        assert!(validate_package_name("a".repeat(257).as_str()).is_err());
+        assert!(validate_package_name("foo/bar").is_err());
+
+        assert!(validate_domain("sub-1.corp.example.com").is_ok());
+        assert!(validate_domain("corp_bad.com").is_err());
+        assert!(validate_domain("").is_err());
+
+        assert!(validate_account_name("svc.user-01").is_ok());
+        assert!(validate_account_name("admin;whoami").is_err());
+        assert!(validate_account_name("admin name").is_err());
+    }
 }

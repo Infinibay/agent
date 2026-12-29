@@ -672,3 +672,203 @@ pub fn path_traversal_unsafe(p: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_valid_enforces_magic_version_bounds_and_epoch() {
+        assert!(hbus_header_valid(HBUS_MAGIC, HBUS_VERSION, 0, 1024, 1, 1));
+        assert!(hbus_header_valid(HBUS_MAGIC, HBUS_VERSION, 1024, 1024, 5, 5));
+        assert!(!hbus_header_valid(0xDEAD_BEEF, HBUS_VERSION, 0, 1024, 1, 1));
+        assert!(!hbus_header_valid(HBUS_MAGIC, 0x0200, 0, 1024, 1, 1));
+        assert!(!hbus_header_valid(HBUS_MAGIC, HBUS_VERSION, 1025, 1024, 1, 1));
+        assert!(!hbus_header_valid(HBUS_MAGIC, HBUS_VERSION, 0, 1024, 1, 2));
+        assert!(!hbus_header_valid(HBUS_MAGIC, HBUS_VERSION, 0, 1024, 0, 0));
+    }
+
+    #[test]
+    fn capability_and_credit_predicates() {
+        assert!(!hbus_capability_allowed(u64::MAX, 0));
+        assert!(hbus_capability_allowed(
+            HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC,
+            HBUS_CAP_SYS_EXEC
+        ));
+        assert!(hbus_capability_allowed(
+            HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC,
+            HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC
+        ));
+        assert!(!hbus_capability_allowed(
+            HBUS_CAP_CONTROL,
+            HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC
+        ));
+
+        assert!(!hbus_credit_available(10, 0));
+        assert!(hbus_credit_available(10, 10));
+        assert!(!hbus_credit_available(9, 10));
+        assert_eq!(hbus_credit_consume(10, 4), Some(6));
+        assert_eq!(hbus_credit_consume(10, 0), None);
+        assert_eq!(hbus_credit_consume(3, 4), None);
+
+        assert!(hbus_validate_rpc_frame(
+            HBUS_MAGIC,
+            HBUS_VERSION,
+            2,
+            2,
+            64,
+            128,
+            HBUS_CAP_CONTROL,
+            HBUS_CAP_CONTROL,
+            5,
+            1
+        ));
+        assert!(!hbus_validate_rpc_frame(
+            HBUS_MAGIC,
+            HBUS_VERSION,
+            2,
+            2,
+            64,
+            128,
+            0,
+            HBUS_CAP_CONTROL,
+            5,
+            1
+        ));
+    }
+
+    #[test]
+    fn ring_seqlock_slab_mount_port_quiesce_vsock_predicates() {
+        assert_eq!(hbus_ring_index(65, 64), 1);
+        assert_eq!(hbus_ring_count(10, 15, 64), 5);
+        assert_eq!(hbus_ring_count(15, 10, 64), 0);
+        assert_eq!(hbus_ring_free_slots(10, 15, 64), 59);
+        assert_eq!(hbus_ring_slot_offset(3, 4096), 12288);
+
+        assert!(hbus_seqlock_even(0));
+        assert!(!hbus_seqlock_even(1));
+        assert!(hbus_seqlock_consistent(4, 4));
+        assert!(!hbus_seqlock_consistent(3, 3));
+        assert!(!hbus_seqlock_consistent(4, 6));
+        assert!(hbus_seqlock_retry_allowed(0));
+        assert!(hbus_seqlock_retry_allowed(2));
+        assert!(!hbus_seqlock_retry_allowed(3));
+
+        assert!(hbus_slab_slice_valid(0, 4, 100, 3996, 4096));
+        assert!(!hbus_slab_slice_valid(0, 4, 100, 3997, 4096));
+        assert!(!hbus_slab_slice_valid(4, 4, 0, 1, 4096));
+        assert!(!hbus_slab_slice_valid(0, 0, 0, 0, 4096));
+        assert!(!hbus_slab_slice_valid(0, 4, 0, 0, 0));
+        assert_eq!(hbus_slab_byte_offset(2, 4096, 64), 8256);
+
+        assert!(hbus_mount_token_valid(10, 20, false, false, false));
+        assert!(!hbus_mount_token_valid(10, 20, false, true, false));
+        assert!(hbus_mount_token_valid(10, 20, false, true, true));
+        assert!(!hbus_mount_token_valid(20, 20, false, false, true));
+        assert!(!hbus_mount_token_valid(10, 20, true, false, true));
+
+        assert!(hbus_port_hint_allowed(true, 8080, 3000, 9999, 1000, 1000, true));
+        assert!(!hbus_port_hint_allowed(false, 8080, 3000, 9999, 1000, 1000, true));
+        assert!(!hbus_port_hint_allowed(true, 2999, 3000, 9999, 1000, 1000, true));
+        assert!(!hbus_port_hint_allowed(true, 8080, 3000, 9999, 1001, 1000, true));
+        assert!(!hbus_port_hint_allowed(true, 8080, 3000, 9999, 1000, 1000, false));
+
+        assert!(hbus_quiesce_timeout_valid(10));
+        assert!(hbus_quiesce_timeout_valid(1000));
+        assert!(!hbus_quiesce_timeout_valid(9));
+        assert!(!hbus_quiesce_timeout_valid(1001));
+
+        assert!(hbus_vsock_cid_valid(3));
+        assert!(!hbus_vsock_cid_valid(2));
+        assert!(!hbus_vsock_cid_valid(u32::MAX));
+    }
+
+    #[test]
+    fn required_capability_maps_all_channels_and_denies_unknown() {
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_CONTROL, CTRL_OP_HELLO), HBUS_CAP_CONTROL);
+        assert_eq!(
+            required_capability_for_channel(HBUS_CHAN_SECRET_BROKER, SECRET_OP_ISSUE_OIDC),
+            HBUS_CAP_SECRET_TOKEN
+        );
+        assert_eq!(
+            required_capability_for_channel(HBUS_CHAN_SECRET_BROKER, SECRET_OP_BLIND_SIGN),
+            HBUS_CAP_SECRET_SIGN
+        );
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_CAP_MOUNT, MOUNT_OP_ISSUE), HBUS_CAP_MOUNT_RO);
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_CLIPBOARD, CLIP_OP_OFFER), HBUS_CAP_CLIPBOARD);
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_COMPUTER_USE, CU_OP_SUBMIT_INPUT), HBUS_CAP_COMPUTER_USE);
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_SYS_EXEC, EXEC_OP_RUN), HBUS_CAP_SYS_EXEC);
+        assert_eq!(required_capability_for_channel(HBUS_CHAN_PORT_HINT, PORT_HINT_OP_REGISTER), HBUS_CAP_NET_PORT_HINT);
+        assert_eq!(
+            required_capability_for_channel(HBUS_CHAN_INTROSPECTION, INTRO_OP_PSI_SNAPSHOT),
+            HBUS_CAP_INTROSPECT
+        );
+        assert_eq!(
+            required_capability_for_channel(HBUS_CHAN_INTROSPECTION, INTRO_OP_QUIESCE_FREEZE),
+            HBUS_CAP_QUIESCE
+        );
+        assert_eq!(
+            required_capability_for_channel(HBUS_CHAN_INTROSPECTION, INTRO_OP_QUIESCE_THAW),
+            HBUS_CAP_QUIESCE
+        );
+        assert_eq!(required_capability_for_channel(99, 0), 0);
+    }
+
+    #[test]
+    fn crc32c_frame_slab_descriptor_and_layout_round_trips() {
+        assert_eq!(crc32c(b""), 0);
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+        let frame = HBusRpcFrame::new(
+            HBUS_CHAN_INTROSPECTION,
+            INTRO_OP_WINDOW_GEOMETRY,
+            42,
+            9,
+            b"hello-wire".to_vec(),
+            HBUS_FLAG_RESPONSE,
+        );
+        let wire = frame.encode_wire();
+        assert_eq!(wire.len(), HBUS_HEADER_BYTES + 10);
+        let decoded = HBusRpcFrame::decode_wire(&wire).unwrap();
+        assert_eq!(decoded, frame);
+        assert!(HBusRpcFrame::decode_wire(&wire[..wire.len() - 1]).is_err());
+
+        let sd = SlabDescriptor {
+            slab_id: 3,
+            generation: 5,
+            offset: 128,
+            length: 4096,
+            flags: 2,
+            session_epoch: 11,
+            crc32c: 0x1234_5678,
+        };
+        let sd_wire = sd.encode();
+        assert_eq!(SlabDescriptor::decode(&sd_wire).unwrap(), sd);
+        assert!(SlabDescriptor::decode(&sd_wire[..39]).is_err());
+
+        assert_eq!(next_pow2_min4k(0), 4096);
+        assert_eq!(next_pow2_min4k(4096), 4096);
+        assert_eq!(next_pow2_min4k(4097), 8192);
+
+        let layout = HBusMemfdLayout::default_with_epoch(0);
+        assert_eq!(layout.session_epoch, 1);
+        assert_eq!(layout.max_payload(), 4096 - 32);
+        assert_eq!(layout.bar2_size(), 1_048_576);
+        assert_eq!(layout.bar4_size(), 524_288);
+
+        assert!(HBusMemfdLayout::compute(1, 64, 31, 4, 4096).is_err());
+        assert!(HBusMemfdLayout::compute(1, 64, 4096, 0, 4096).is_err());
+        assert!(HBusMemfdLayout::compute(1, 64, 4096, 4, 1024).is_err());
+    }
+
+    #[test]
+    fn path_traversal_unsafe_checks_segments_and_nul_bytes() {
+        assert!(path_traversal_unsafe(""));
+        assert!(path_traversal_unsafe("foo\0bar"));
+        assert!(path_traversal_unsafe("../etc/passwd"));
+        assert!(path_traversal_unsafe("a/b/../c"));
+        assert!(path_traversal_unsafe(r"a\..\b"));
+        assert!(!path_traversal_unsafe("a..b.txt"));
+        assert!(!path_traversal_unsafe("/var/tmp/report..2026.log"));
+    }
+}

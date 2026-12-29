@@ -180,7 +180,24 @@ async fn main() -> Result<()> {
 
     let mut config = Config::load()?;
     apply_env_overrides(&mut config);
+    apply_cli_args(&mut config, &args);
+    config.validate_and_fix();
 
+    debug!("HyperBus config: {:?}", config);
+
+    let mut service = InfiniService::new(config, debug_mode);
+    let shutdown_handle = service.shutdown_handle();
+    spawn_shutdown_signal_handler(shutdown_handle);
+
+    if let Err(e) = service.initialize().await {
+        error!("InfiniService initialization failed: {}", e);
+        return Err(e);
+    }
+
+    service.run().await
+}
+
+fn apply_cli_args(config: &mut Config, args: &[String]) {
     for i in 0..args.len() {
         if args[i] == "--hbus-shm" && i + 1 < args.len() {
             config.hbus_shm_path = Some(PathBuf::from(&args[i + 1]));
@@ -201,20 +218,6 @@ async fn main() -> Result<()> {
             config.apply_development_mode();
         }
     }
-    config.validate_and_fix();
-
-    debug!("HyperBus config: {:?}", config);
-
-    let mut service = InfiniService::new(config, debug_mode);
-    let shutdown_handle = service.shutdown_handle();
-    spawn_shutdown_signal_handler(shutdown_handle);
-
-    if let Err(e) = service.initialize().await {
-        error!("InfiniService initialization failed: {}", e);
-        return Err(e);
-    }
-
-    service.run().await
 }
 
 fn spawn_shutdown_signal_handler(shutdown_handle: std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -286,6 +289,57 @@ mod tests {
             .expect("SIGTERM handler should complete promptly")
             .unwrap();
         assert!(flag.load(Ordering::SeqCst), "SIGTERM must set shutdown flag");
+    }
+
+    #[test]
+    fn cli_args_configure_transport_and_port_hint() {
+        let mut cfg = Config::default();
+        let args: Vec<String> = [
+            "infiniservice",
+            "--hbus-shm",
+            "/dev/helios_shm0",
+            "--vsock-cid",
+            "3",
+            "--vsock-port",
+            "5000",
+            "--require-transport",
+            "--enable-port-hint",
+            "--aggressive-retry",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        apply_cli_args(&mut cfg, &args);
+        cfg.validate_and_fix();
+
+        assert_eq!(cfg.hbus_shm_path, Some(PathBuf::from("/dev/helios_shm0")));
+        assert_eq!(cfg.hbus_vsock_cid, 3);
+        assert_eq!(cfg.hbus_vsock_port, 5000);
+        assert!(cfg.require_transport);
+        assert!(cfg.port_hint_enabled);
+        assert_ne!(cfg.hbus_granted_caps & HBUS_CAP_NET_PORT_HINT, 0);
+        assert_eq!(cfg.min_backoff_secs, 1);
+        assert_eq!(cfg.max_backoff_secs, 10);
+    }
+
+    #[test]
+    fn cli_args_ignore_invalid_numeric_flags_safely() {
+        let mut cfg = Config::default();
+        let orig_port = cfg.hbus_vsock_port;
+        let args: Vec<String> = [
+            "infiniservice",
+            "--vsock-cid",
+            "not-a-number",
+            "--vsock-port",
+            "bad",
+            "--hbus-shm",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        apply_cli_args(&mut cfg, &args);
+        assert_eq!(cfg.hbus_vsock_port, orig_port);
+        assert!(cfg.hbus_shm_path.is_none());
     }
 }
 

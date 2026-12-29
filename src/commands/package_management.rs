@@ -25,3 +25,13 @@ impl PackageManager {
         PackageManager
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_manager_marker_constructs() {
+        let _pm = PackageManager::new();
+    }
+}

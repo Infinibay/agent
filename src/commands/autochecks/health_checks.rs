@@ -32,28 +32,17 @@ impl DiskSpaceCheck {
             critical_threshold,
         }
     }
-}
 
-#[async_trait::async_trait]
-impl HealthCheck for DiskSpaceCheck {
-    fn name(&self) -> &str {
-        "disk_space"
-    }
+    /// Evaluate disk space health against a slice of `DiskMetrics`.
+    /// Always checks every disk so a critical drive is never shadowed by an earlier warning drive.
+    pub fn evaluate(&self, disk_metrics: &[DiskMetrics]) -> CheckResult {
+        let mut worst_warning: Option<CheckResult> = None;
 
-    fn category(&self) -> CheckCategory {
-        CheckCategory::Resource
-    }
-
-    async fn execute(&self, context: &CheckContext) -> Result<CheckResult> {
-        debug!("Executing disk space health check");
-        
-        let disk_metrics = context.get_latest_disk_metrics()?;
-        
-        for disk in &disk_metrics {
+        for disk in disk_metrics {
             let free_percent = 100.0 - disk.usage_percent;
-            
+
             if free_percent < self.critical_threshold {
-                return Ok(CheckResult {
+                return CheckResult {
                     check_name: self.name().to_string(),
                     category: self.category(),
                     status: HealthStatus::Critical,
@@ -75,9 +64,9 @@ impl HealthCheck for DiskSpaceCheck {
                     confidence: 1.0,
                     timestamp: SystemTime::now(),
                     execution_time_ms: 0,
-                });
-            } else if free_percent < self.warning_threshold {
-                return Ok(CheckResult {
+                };
+            } else if free_percent < self.warning_threshold && worst_warning.is_none() {
+                worst_warning = Some(CheckResult {
                     check_name: self.name().to_string(),
                     category: self.category(),
                     status: HealthStatus::Warning,
@@ -101,8 +90,12 @@ impl HealthCheck for DiskSpaceCheck {
                 });
             }
         }
-        
-        Ok(CheckResult {
+
+        if let Some(warning) = worst_warning {
+            return warning;
+        }
+
+        CheckResult {
             check_name: self.name().to_string(),
             category: self.category(),
             status: HealthStatus::Healthy,
@@ -117,7 +110,24 @@ impl HealthCheck for DiskSpaceCheck {
             confidence: 1.0,
             timestamp: SystemTime::now(),
             execution_time_ms: 0,
-        })
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl HealthCheck for DiskSpaceCheck {
+    fn name(&self) -> &str {
+        "disk_space"
+    }
+
+    fn category(&self) -> CheckCategory {
+        CheckCategory::Resource
+    }
+
+    async fn execute(&self, context: &CheckContext) -> Result<CheckResult> {
+        debug!("Executing disk space health check");
+        let disk_metrics = context.get_latest_disk_metrics()?;
+        Ok(self.evaluate(&disk_metrics))
     }
 
     fn can_auto_remediate(&self) -> bool {
@@ -1024,14 +1034,25 @@ mod tests {
     #[tokio::test]
     async fn test_disk_space_check_healthy() {
         let check = DiskSpaceCheck::new(30.0, 10.0);
-        
-        // Mock context with healthy disk space
+
+        let healthy_disks = vec![DiskMetrics {
+            mount_point: "/".to_string(),
+            total_bytes: 100 * 1_073_741_824,
+            available_bytes: 60 * 1_073_741_824,
+            usage_percent: 40.0,
+        }];
+        let result = check.evaluate(&healthy_disks);
+        assert_eq!(result.status, HealthStatus::Healthy);
+        assert!(result.remediation.is_none());
+
+        // Also exercise live execute() with non-flaky 0% thresholds
+        let live_check = DiskSpaceCheck::new(0.0, 0.0);
         let context = CheckContext {
             vm_info: VmInfo {
                 cpu_count: 4,
                 memory_mb: 8192,
-                os_type: "Windows".to_string(),
-                os_version: "10.0.19041".to_string(),
+                os_type: "Linux".to_string(),
+                os_version: "6.0".to_string(),
             },
             metrics_history: MetricsHistory {
                 cpu_usage: vec![],
@@ -1041,9 +1062,42 @@ mod tests {
             },
             config: AutoCheckConfig::default(),
         };
-        
-        let result = check.execute(&context).await.unwrap();
-        assert_eq!(result.status, HealthStatus::Healthy);
+        let live_result = live_check.execute(&context).await.unwrap();
+        assert_eq!(live_result.status, HealthStatus::Healthy);
+    }
+
+    #[test]
+    fn test_disk_space_check_warning_and_critical_precedence() {
+        let check = DiskSpaceCheck::new(30.0, 10.0);
+
+        let warning_only = vec![DiskMetrics {
+            mount_point: "/var".to_string(),
+            total_bytes: 100 * 1_073_741_824,
+            available_bytes: 20 * 1_073_741_824,
+            usage_percent: 80.0,
+        }];
+        let res = check.evaluate(&warning_only);
+        assert_eq!(res.status, HealthStatus::Warning);
+        assert!(matches!(res.remediation, Some(RemediationAction::SuggestCleanup { .. })));
+
+        // Critical drive after a warning drive must still report Critical
+        let warning_then_critical = vec![
+            DiskMetrics {
+                mount_point: "/var".to_string(),
+                total_bytes: 100 * 1_073_741_824,
+                available_bytes: 20 * 1_073_741_824,
+                usage_percent: 80.0,
+            },
+            DiskMetrics {
+                mount_point: "/".to_string(),
+                total_bytes: 100 * 1_073_741_824,
+                available_bytes: 5 * 1_073_741_824,
+                usage_percent: 95.0,
+            },
+        ];
+        let res = check.evaluate(&warning_then_critical);
+        assert_eq!(res.status, HealthStatus::Critical);
+        assert!(matches!(res.remediation, Some(RemediationAction::CleanupDisk { .. })));
     }
 
     #[test]

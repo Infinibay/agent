@@ -5,7 +5,7 @@
 //!
 //! # Example: Simple cache without TTL
 //! ```no_run
-//! use crate::commands::common::cache::AsyncCache;
+//! use infiniservice::commands::common::cache::AsyncCache;
 //! use std::collections::HashMap;
 //!
 //! async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,7 +27,7 @@
 //!
 //! # Example: Cache with TTL (5 minutes)
 //! ```no_run
-//! use crate::commands::common::cache::AsyncCache;
+//! use infiniservice::commands::common::cache::AsyncCache;
 //! use std::time::Duration;
 //! use std::collections::HashMap;
 //!
@@ -124,7 +124,7 @@ where
     ///
     /// # Example
     /// ```no_run
-    /// use crate::commands::common::cache::AsyncCache;
+    /// use infiniservice::commands::common::cache::AsyncCache;
     /// let cache = AsyncCache::<String, String>::new("apt-packages");
     /// ```
     pub fn new(name: &str) -> Self {
@@ -144,7 +144,7 @@ where
     ///
     /// # Example
     /// ```no_run
-    /// use crate::commands::common::cache::AsyncCache;
+    /// use infiniservice::commands::common::cache::AsyncCache;
     /// use std::time::Duration;
     /// let cache = AsyncCache::<String, String>::with_ttl("winget-updates", Duration::from_secs(300));
     /// ```
@@ -172,7 +172,7 @@ where
     ///
     /// # Example
     /// ```no_run
-    /// use crate::commands::common::cache::AsyncCache;
+    /// use infiniservice::commands::common::cache::AsyncCache;
     /// use std::collections::HashMap;
     ///
     /// async fn example() {

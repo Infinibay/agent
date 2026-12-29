@@ -865,4 +865,29 @@ mod tests {
         let json = serde_json::to_string(&threat).unwrap();
         assert!(json.contains("Test.Threat"));
     }
+
+    #[test]
+    fn test_scan_result_round_trip() {
+        let scan = ScanResult {
+            scan_type: DefenderScanType::Quick,
+            started_at: SystemTime::now(),
+            status: ScanStatus::Completed,
+            threats_found: Some(0),
+            scan_duration_ms: Some(1500),
+        };
+        let json = serde_json::to_string(&scan).unwrap();
+        let parsed: ScanResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.threats_found, Some(0));
+        assert_eq!(parsed.scan_duration_ms, Some(1500));
+        assert!(matches!(parsed.status, ScanStatus::Completed));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn test_non_windows_defender_stubs_return_platform_error() {
+        assert!(get_defender_status().await.is_err());
+        assert!(check_windows_defender().await.is_err());
+        assert!(run_defender_scan(DefenderScanType::Quick).await.is_err());
+        assert!(get_threat_history_async().await.is_err());
+    }
 }

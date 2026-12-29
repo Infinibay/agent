@@ -1320,4 +1320,252 @@ mod tests {
         let out = String::from_utf8(stdout).unwrap();
         assert_eq!(out.trim(), "safe; echo INJECTED | cat $(id) $HOME");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_exec_handles_empty_command_stderr_exit_code_and_timeout() {
+        let empty = ExecRequest {
+            exec_id: 1,
+            command: String::new(),
+            args: vec![],
+            cwd: String::new(),
+            timeout_ms: 1000,
+        };
+        assert!(execute_direct_exec(&empty).await.is_err());
+
+        let err_cmd = ExecRequest {
+            exec_id: 2,
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo out; echo err >&2; exit 42".to_string()],
+            cwd: "/tmp".to_string(),
+            timeout_ms: 2000,
+        };
+        let (stdout, stderr, code) = execute_direct_exec(&err_cmd).await.unwrap();
+        assert_eq!(String::from_utf8(stdout).unwrap().trim(), "out");
+        assert_eq!(String::from_utf8(stderr).unwrap().trim(), "err");
+        assert_eq!(code, 42);
+
+        let slow = ExecRequest {
+            exec_id: 3,
+            command: "/bin/sleep".to_string(),
+            args: vec!["5".to_string()],
+            cwd: String::new(),
+            timeout_ms: 50,
+        };
+        let err = execute_direct_exec(&slow).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_dispatch_control_introspection_clipboard_secret_and_port_hint() {
+        use std::os::unix::net::UnixStream;
+
+        let all_caps = HBUS_CAP_CONTROL
+            | HBUS_CAP_INTROSPECT
+            | HBUS_CAP_QUIESCE
+            | HBUS_CAP_SYS_EXEC
+            | HBUS_CAP_CLIPBOARD
+            | HBUS_CAP_SECRET_TOKEN
+            | HBUS_CAP_NET_PORT_HINT
+            | HBUS_CAP_MOUNT_RO
+            | HBUS_CAP_COMPUTER_USE;
+
+        let mut cfg = Config::default();
+        cfg.hbus_granted_caps = all_caps;
+        cfg.port_hint_enabled = true;
+        cfg.port_hint_min_port = 3000;
+        cfg.port_hint_max_port = 9000;
+        cfg.port_hint_allowed_uid = 1000;
+
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        guest_sock.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut host = BinaryStream::Unix(host_sock);
+        let mut host_credits = 1000u64;
+
+        let mut svc = InfiniService::new(cfg, true);
+        assert_eq!(*svc.connection_state(), ConnectionState::Disconnected);
+
+        let transport = HyperBusTransport::from_binary_stream(
+            BinaryStream::Unix(guest_sock),
+            1,
+            all_caps,
+            128,
+            "unit_test",
+        );
+        svc.communicator_mut().attach_transport(transport);
+        svc.initialize().await.unwrap();
+        assert_eq!(
+            *svc.connection_state(),
+            ConnectionState::Connected(TransportMode::VsockFallback)
+        );
+
+        // Drain initial CTRL_OP_HELLO from initialize()
+        let hello = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(hello.header.channel_id, HBUS_CHAN_CONTROL);
+        assert_eq!(hello.header.opcode, CTRL_OP_HELLO);
+
+        // 1. CONTROL heartbeat echo
+        let hb = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT, 10, 1, b"hb-1".to_vec(), 0);
+        svc.dispatch_frame(hb).await.unwrap();
+        let resp = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(resp.payload, b"hb-1");
+
+        // 2. CONTROL cap update clamps escalation attempts to local max
+        let cap_upd = HBusRpcFrame::new(
+            HBUS_CHAN_CONTROL,
+            CTRL_OP_CAP_UPDATE,
+            11,
+            1,
+            serde_json::to_vec(&serde_json::json!({ "granted_caps": u64::MAX })).unwrap(),
+            0,
+        );
+        svc.dispatch_frame(cap_upd).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(svc.communicator_mut().granted_caps(), all_caps);
+
+        // 3. INTROSPECTION PSI snapshot + Window Geometry upsert + snapshot request
+        let psi_req = HBusRpcFrame::new(HBUS_CHAN_INTROSPECTION, INTRO_OP_PSI_SNAPSHOT, 12, 1, vec![], 0);
+        svc.dispatch_frame(psi_req).await.unwrap();
+        let psi_resp = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        let _parsed_psi: PsiSnapshot = serde_json::from_slice(&psi_resp.payload).unwrap();
+
+        let wg_upsert = WindowGeometry {
+            window_id: 7,
+            pid: 42,
+            title: "Term".to_string(),
+            app_id: "term".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            z_order: 1,
+            focused: true,
+            visible: true,
+        };
+        let wg_frame = HBusRpcFrame::new(
+            HBUS_CHAN_INTROSPECTION,
+            INTRO_OP_WINDOW_GEOMETRY,
+            13,
+            1,
+            serde_json::to_vec(&wg_upsert).unwrap(),
+            0,
+        );
+        svc.dispatch_frame(wg_frame).await.unwrap();
+        let wg_resp = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(u32::from_le_bytes(wg_resp.payload.try_into().unwrap()), 1);
+
+        // 4. PORT_HINT register + list
+        let ph_reg = HBusRpcFrame::new(
+            HBUS_CHAN_PORT_HINT,
+            PORT_HINT_OP_REGISTER,
+            14,
+            1,
+            serde_json::to_vec(&serde_json::json!({
+                "bind_addr": "127.0.0.1",
+                "port": 8080,
+                "uid": 1000,
+                "label": "web"
+            }))
+            .unwrap(),
+            0,
+        );
+        svc.dispatch_frame(ph_reg).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+
+        let ph_list = HBusRpcFrame::new(HBUS_CHAN_PORT_HINT, PORT_HINT_OP_LIST, 15, 1, vec![], 0);
+        svc.dispatch_frame(ph_list).await.unwrap();
+        let ph_resp = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        let entries: Vec<PortHintEntry> = serde_json::from_slice(&ph_resp.payload).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].port, 8080);
+
+        // 5. CLIPBOARD offer
+        let desc = SlabDescriptor {
+            slab_id: 0,
+            generation: 1,
+            offset: 0,
+            length: 123,
+            flags: 1,
+            session_epoch: 1,
+            crc32c: 0,
+        };
+        let clip = HBusRpcFrame::new(HBUS_CHAN_CLIPBOARD, CLIP_OP_OFFER, 16, 1, desc.encode().to_vec(), 0);
+        svc.dispatch_frame(clip).await.unwrap();
+        let clip_resp = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(u64::from_le_bytes(clip_resp.payload.try_into().unwrap()), 123);
+
+        // 6. SECRET_BROKER store + revoke
+        let sb_store = HBusRpcFrame::new(HBUS_CHAN_SECRET_BROKER, SECRET_OP_ISSUE_OIDC, 17, 1, b"tok".to_vec(), 0);
+        svc.dispatch_frame(sb_store).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        let sb_rev = HBusRpcFrame::new(HBUS_CHAN_SECRET_BROKER, SECRET_OP_REVOKE_TOKEN, 18, 1, vec![], 0);
+        svc.dispatch_frame(sb_rev).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+
+        // 7. CAP_MOUNT & COMPUTER_USE acks
+        let mnt = HBusRpcFrame::new(HBUS_CHAN_CAP_MOUNT, MOUNT_OP_ISSUE, 19, 1, vec![], 0);
+        svc.dispatch_frame(mnt).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+
+        let cu = HBusRpcFrame::new(HBUS_CHAN_COMPUTER_USE, CU_OP_REGISTER_FRAME, 20, 1, vec![], 0);
+        svc.dispatch_frame(cu).await.unwrap();
+        let _ = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+
+        // 8. SYS_EXEC fails closed on invalid UTF-8 / unauthenticated payload
+        let bad_utf8 = HBusRpcFrame::new(HBUS_CHAN_SYS_EXEC, EXEC_OP_SAFE_CMD, 21, 1, vec![0xFF, 0xFE], 0);
+        assert!(svc.dispatch_frame(bad_utf8).await.is_err());
+        let err_f = host.read_frame_validated(1, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_ne!(err_f.header.flags & HBUS_FLAG_ERROR, 0);
+
+        // 9. CONTROL epoch sync bumps session epoch
+        let ep_sync = HBusRpcFrame::new(
+            HBUS_CHAN_CONTROL,
+            CTRL_OP_EPOCH_SYNC,
+            22,
+            1,
+            serde_json::to_vec(&serde_json::json!({ "new_session_epoch": 5 })).unwrap(),
+            0,
+        );
+        svc.dispatch_frame(ep_sync).await.unwrap();
+        assert_eq!(svc.communicator_mut().session_epoch(), 5);
+        let ep_resp = host.read_frame_validated(5, all_caps, &mut host_credits, 1).unwrap().unwrap();
+        assert_eq!(ep_resp.header.session_epoch, 5);
+
+        // 10. CONTROL shutdown sets shutdown flag
+        let shut = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_SHUTDOWN, 23, 5, vec![], 0);
+        svc.dispatch_frame(shut).await.unwrap();
+        assert!(svc.shutdown_handle().load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_dispatch_denies_ungranted_capability() {
+        use std::os::unix::net::UnixStream;
+
+        let mut cfg = Config::default();
+        cfg.hbus_granted_caps = HBUS_CAP_CONTROL;
+        let (host_sock, guest_sock) = UnixStream::pair().unwrap();
+        host_sock.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut host = BinaryStream::Unix(host_sock);
+
+        let mut svc = InfiniService::new(cfg, false);
+        svc.communicator_mut().attach_transport(HyperBusTransport::from_binary_stream(
+            BinaryStream::Unix(guest_sock),
+            1,
+            HBUS_CAP_CONTROL,
+            16,
+            "cap_test",
+        ));
+
+        let unauth = HBusRpcFrame::new(HBUS_CHAN_CLIPBOARD, CLIP_OP_OFFER, 99, 1, vec![], 0);
+        assert!(svc.dispatch_frame(unauth).await.is_err());
+        let mut credits = 10;
+        let err_f = host
+            .read_frame_validated(1, HBUS_CAP_CONTROL | HBUS_CAP_CLIPBOARD, &mut credits, 1)
+            .unwrap()
+            .unwrap();
+        assert_ne!(err_f.header.flags & HBUS_FLAG_ERROR, 0);
+    }
 }

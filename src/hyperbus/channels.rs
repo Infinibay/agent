@@ -1101,3 +1101,238 @@ pub fn publish_introspection_to_telemetry(
     };
     page.publish(&snap, ext);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_secret_zeroizes_explicitly() {
+        let mut secret = LockedSecret::new(b"top-secret-token".to_vec());
+        assert_eq!(secret.as_bytes(), b"top-secret-token");
+        assert!(!secret.is_all_zero());
+        secret.zeroize();
+        assert!(secret.is_all_zero());
+    }
+
+    #[test]
+    fn secret_broker_enforces_caps_ttl_and_payload_bounds() {
+        let mut client = SecretBrokerClient::new(1);
+        let req = SecretTokenRequest {
+            key_id: "k1".to_string(),
+            kind: CredentialKind::OidcJwt,
+            subject: "vm-1".to_string(),
+            audience: "api".to_string(),
+            ttl_sec: 300,
+        };
+        assert!(client.build_token_request_frame(1, &req, 0).is_err());
+
+        let mut bad_ttl = req.clone();
+        bad_ttl.ttl_sec = 0;
+        assert!(client.build_token_request_frame(1, &bad_ttl, HBUS_CAP_SECRET_TOKEN).is_err());
+        bad_ttl.ttl_sec = SECRET_MAX_TTL_SEC + 1;
+        assert!(client.build_token_request_frame(1, &bad_ttl, HBUS_CAP_SECRET_TOKEN).is_err());
+
+        let mut empty_sub = req.clone();
+        empty_sub.subject.clear();
+        assert!(client.build_token_request_frame(1, &empty_sub, HBUS_CAP_SECRET_TOKEN).is_err());
+
+        let frame = client.build_token_request_frame(10, &req, HBUS_CAP_SECRET_TOKEN).unwrap();
+        assert_eq!(frame.header.channel_id, HBUS_CHAN_SECRET_BROKER);
+        assert_eq!(frame.header.opcode, SECRET_OP_ISSUE_OIDC);
+
+        let mtls = SecretTokenRequest {
+            kind: CredentialKind::MtlsClientCert,
+            ..req
+        };
+        let mtls_frame = client.build_token_request_frame(11, &mtls, HBUS_CAP_SECRET_TOKEN).unwrap();
+        assert_eq!(mtls_frame.header.opcode, SECRET_OP_ISSUE_MTLS);
+
+        // Blind sign checks
+        assert!(client.build_blind_sign_frame(12, "k1", "ssh", b"msg".to_vec(), 0).is_err());
+        assert!(client
+            .build_blind_sign_frame(12, "k1", "ssh", vec![], HBUS_CAP_SECRET_SIGN)
+            .is_err());
+        assert!(client
+            .build_blind_sign_frame(12, "k1", "ssh", vec![1u8; SECRET_MAX_SIGN_PAYLOAD + 1], HBUS_CAP_SECRET_SIGN)
+            .is_err());
+
+        let sign_frame = client
+            .build_blind_sign_frame(12, "k1", "ssh", b"payload".to_vec(), HBUS_CAP_SECRET_SIGN)
+            .unwrap();
+        assert_eq!(sign_frame.header.opcode, SECRET_OP_BLIND_SIGN);
+
+        client.store_ephemeral_secret(1, b"ephemeral".to_vec());
+        client.bump_session_epoch(2);
+        assert_eq!(client.active_secrets.len(), 0);
+    }
+
+    #[test]
+    fn capability_mount_manager_validates_paths_caps_mac_expiry_and_revocation() {
+        let mut mgr = CapabilityMountManager::new(1, [0x42u8; 32]);
+
+        // Reject traversal & zero TTL & missing cap
+        assert!(mgr.issue_token("../bad", "/host", MountPolicy::ReadOnly, 100, 50, HBUS_CAP_MOUNT_RO).is_err());
+        assert!(mgr.issue_token("/mnt", "/host", MountPolicy::ReadOnly, 100, 0, HBUS_CAP_MOUNT_RO).is_err());
+        assert!(mgr.issue_token("/mnt", "/host", MountPolicy::ReadWrite, 100, 50, HBUS_CAP_MOUNT_RO).is_err());
+
+        let ro = mgr
+            .issue_token("/mnt/ro", "/srv/share", MountPolicy::ReadOnly, 100, 50, HBUS_CAP_MOUNT_RO)
+            .unwrap();
+        assert_eq!(mgr.authorize_access(ro.token_id, &ro.scope_mac, false, 120).unwrap(), "/srv/share");
+        assert!(mgr.authorize_access(ro.token_id, &ro.scope_mac, true, 120).is_err());
+        assert!(mgr.authorize_access(ro.token_id, &ro.scope_mac, false, 150).is_err());
+
+        let mut bad_mac = ro.scope_mac;
+        bad_mac[0] ^= 1;
+        assert!(mgr.authorize_access(ro.token_id, &bad_mac, false, 120).is_err());
+
+        assert!(mgr.revoke_token(ro.token_id));
+        assert!(!mgr.revoke_token(999));
+        assert!(mgr.authorize_access(ro.token_id, &ro.scope_mac, false, 120).is_err());
+    }
+
+    #[test]
+    fn clipboard_slab_channel_enforces_caps_and_dnd_path_safety() {
+        let mut arena = SlabArena::create(2, 4096, 1).unwrap();
+        let mut ch = ClipboardSlabChannel::new();
+
+        assert!(ch
+            .publish_transfer(&mut arena, TransferDirection::HostToGuest, "text/plain", b"hi", false, "", 0)
+            .is_err());
+        assert!(ch
+            .publish_transfer(&mut arena, TransferDirection::HostToGuest, "application/octet-stream", b"x", true, "../evil", HBUS_CAP_DND)
+            .is_err());
+
+        let offer = ch
+            .publish_transfer(
+                &mut arena,
+                TransferDirection::GuestToHost,
+                "text/plain",
+                b"clipboard-text",
+                false,
+                "",
+                HBUS_CAP_CLIPBOARD,
+            )
+            .unwrap();
+        assert_eq!(arena.available_slabs(), 1);
+        let bytes = ch.consume_transfer(&mut arena, offer.transfer_id).unwrap();
+        assert_eq!(bytes, b"clipboard-text");
+        assert_eq!(arena.available_slabs(), 2);
+        assert!(ch.consume_transfer(&mut arena, offer.transfer_id).is_err());
+    }
+
+    #[test]
+    fn exec_chunk_and_exit_binary_round_trip() {
+        let chunk = ExecChunk {
+            exec_id: 77,
+            stream_id: 1,
+            seq: 3,
+            data: b"stdout-line\n".to_vec(),
+            eof: true,
+        };
+        let encoded = chunk.encode_binary();
+        let decoded = ExecChunk::decode_binary(&encoded).unwrap();
+        assert_eq!(decoded.exec_id, 77);
+        assert_eq!(decoded.stream_id, 1);
+        assert_eq!(decoded.seq, 3);
+        assert_eq!(decoded.data, b"stdout-line\n");
+        assert!(decoded.eof);
+        assert!(ExecChunk::decode_binary(&encoded[..17]).is_err());
+        assert!(ExecChunk::decode_binary(&encoded[..encoded.len() - 1]).is_err());
+
+        let exit = ExecExit {
+            exec_id: 77,
+            exit_code: -15,
+            elapsed_us: 12345,
+        };
+        let ebytes = exit.encode_binary();
+        let edec = ExecExit::decode_binary(&ebytes).unwrap();
+        assert_eq!(edec.exec_id, 77);
+        assert_eq!(edec.exit_code, -15);
+        assert_eq!(edec.elapsed_us, 12345);
+        assert!(ExecExit::decode_binary(&ebytes[..19]).is_err());
+    }
+
+    #[test]
+    fn port_hint_registry_is_deny_by_default_and_enforces_allowlist() {
+        let mut disabled = PortHintRegistry::disabled();
+        assert!(disabled
+            .register_hint("127.0.0.1", 8080, 1000, "dev", HBUS_CAP_NET_PORT_HINT)
+            .is_err());
+
+        let mut reg = PortHintRegistry::opt_in(3000, 9000, 1000);
+        assert!(reg.register_hint("127.0.0.1", 8080, 1000, "dev", 0).is_err());
+        assert!(reg.register_hint("0.0.0.0", 8080, 1000, "dev", HBUS_CAP_NET_PORT_HINT).is_err());
+        assert!(reg.register_hint("127.0.0.1", 80, 1000, "dev", HBUS_CAP_NET_PORT_HINT).is_err());
+        assert!(reg.register_hint("127.0.0.1", 8080, 0, "dev", HBUS_CAP_NET_PORT_HINT).is_err());
+
+        reg.register_hint("127.0.0.1", 8080, 1000, "http", HBUS_CAP_NET_PORT_HINT).unwrap();
+        reg.register_hint("::1", 3000, 1000, "vite", HBUS_CAP_NET_PORT_HINT).unwrap();
+        assert_eq!(reg.entries().len(), 2);
+    }
+
+    #[test]
+    fn psi_parser_quiesce_state_machine_and_window_table() {
+        let content = "some avg10=1.25 avg60=0.50 avg300=0.10 total=1234\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=5678\n";
+        let m = parse_psi_content(content);
+        assert_eq!(m.some_avg10_ppm, 12_500);
+        assert_eq!(m.some_avg60_ppm, 5_000);
+        assert_eq!(m.some_avg300_ppm, 1_000);
+        assert_eq!(m.full_avg10_ppm, 2_500);
+        assert_eq!(m.full_total_us, 5678);
+
+        let mut q = QuiesceHandshake::new();
+        assert_eq!(q.state_code(), QuiesceState::Running as u32);
+        assert!(q.request_freeze(1, 500, 1_000_000, 0).is_err());
+        assert!(q.request_freeze(1, 5, 1_000_000, HBUS_CAP_QUIESCE).is_err());
+        q.request_freeze(1, 500, 1_000_000, HBUS_CAP_QUIESCE).unwrap();
+        assert_eq!(q.active_freeze_id(), 1);
+        assert!(q.request_freeze(2, 500, 1_000_000, HBUS_CAP_QUIESCE).is_err());
+        assert!(q.ack_frozen(99, 2_000_000).is_err());
+        let dur_us = q.ack_frozen(1, 11_000_000).unwrap();
+        assert_eq!(dur_us, 10_000);
+        assert_eq!(q.state_code(), QuiesceState::Frozen as u32);
+        assert!(!q.check_timeout(100_000_000));
+        q.request_thaw(1).unwrap();
+        q.ack_thawed(1).unwrap();
+        assert_eq!(q.state_code(), QuiesceState::Running as u32);
+
+        // Timeout transitions to Failed
+        q.request_freeze(2, 100, 1_000_000, HBUS_CAP_QUIESCE).unwrap();
+        assert!(q.check_timeout(200_000_000));
+        assert_eq!(q.state_code(), QuiesceState::Failed as u32);
+
+        // Window table & telemetry publish
+        let mut table = WindowGeometryTable::new();
+        table.upsert(WindowGeometry {
+            window_id: 1,
+            pid: 100,
+            title: "Editor".to_string(),
+            app_id: "code".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            z_order: 1,
+            focused: true,
+            visible: true,
+        });
+        assert_eq!(table.count(), 1);
+        assert_eq!(table.focused_window_id(), Some(1));
+        let mut page = TelemetryPage::new(1);
+        let psi = PsiSnapshot {
+            cpu: m,
+            memory: PsiMetric::default(),
+            io: PsiMetric::default(),
+            captured_at_ns: 1,
+        };
+        publish_introspection_to_telemetry(&mut page, &psi, &q, &table, true, 1, 10, 20, 0, 512, None);
+        let (snap, _) = page.read_consistent().unwrap();
+        assert_eq!(snap.active_windows, 1);
+        assert_eq!(snap.cpu_pressure_avg10_ppm, 12_500);
+        assert!(snap.vsock_fallback_active);
+        assert!(table.remove(1));
+        assert!(!table.remove(1));
+    }
+}

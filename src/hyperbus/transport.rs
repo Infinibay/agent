@@ -1063,12 +1063,16 @@ impl HyperBusTransport {
     pub fn sync_or_bump_epoch(&mut self, explicit_new_epoch: Option<u64>) -> Option<u64> {
         match &mut self.backend {
             TransportBackend::Shm(region) => {
-                if let Some(ep) = explicit_new_epoch {
+                let bumped = if let Some(ep) = explicit_new_epoch {
                     if ep > self.session_epoch {
-                        let _ = region.signal_epoch_bump(ep);
+                        region.apply_local_epoch_bump(ep)
+                    } else {
+                        region.sync_session_epoch()
                     }
-                }
-                if let Some(new_ep) = region.sync_session_epoch() {
+                } else {
+                    region.sync_session_epoch()
+                };
+                if let Some(new_ep) = bumped {
                     self.session_epoch = new_ep;
                     self.granted_caps = region.granted_caps();
                     self.credits = region.available_credits();
@@ -1184,5 +1188,135 @@ impl HyperBusTransport {
                 Err(anyhow!("Plane 3 Slab Arena requires Mode 1 (PCIe SHM)"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_mode_display_and_default_config() {
+        assert_eq!(TransportMode::PcieShm.to_string(), "pcie-shm");
+        assert_eq!(TransportMode::VsockFallback.to_string(), "vsock-fallback");
+
+        let cfg = HyperBusTransportConfig::default();
+        assert_eq!(cfg.vsock_cid, HBUS_HOST_VSOCK_CID);
+        assert_eq!(cfg.vsock_port, HBUS_DEFAULT_VSOCK_PORT);
+        assert_eq!(cfg.initial_session_epoch, 1);
+        assert_eq!(cfg.initial_credits, 256);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_transport_round_trip_credits_epoch_and_slabs() {
+        let layout = HBusMemfdLayout::compute(1, 8, 512, 2, 4096).unwrap();
+        let caps = HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC;
+        let host_region = LiveHBusRegion::create_memfd(layout, caps, 10).unwrap();
+        let guest_region =
+            LiveHBusRegion::attach_fd(host_region.raw_fd(), false, layout, caps, 10).unwrap();
+
+        let mut transport = HyperBusTransport::from_shm_region(guest_region);
+        assert!(transport.is_pcie_shm());
+        assert!(!transport.is_vsock_fallback());
+        assert_eq!(transport.fallback_reason(), "");
+        assert_eq!(transport.next_req_id(), 1);
+        assert_eq!(transport.next_req_id(), 2);
+
+        // Telemetry publish & read
+        let snap = TelemetrySnapshot::empty(1);
+        assert_eq!(transport.publish_telemetry(&snap, None).unwrap(), 2);
+        let (read_snap, _) = transport.read_telemetry().unwrap();
+        assert_eq!(read_snap.session_epoch, 1);
+        assert!(!read_snap.vsock_fallback_active);
+
+        // RX frame receive + credit consumption + replenishment capped at max_credits
+        let rx_frame = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT, 9, 1, b"ping".to_vec(), 0);
+        host_region.push_rx_rpc(&rx_frame).unwrap();
+        let got = transport.recv_frame(3).unwrap().unwrap();
+        assert_eq!(got.payload, b"ping");
+        assert_eq!(transport.available_credits(), 7);
+        transport.replenish_credits(100);
+        assert_eq!(transport.available_credits(), 10);
+
+        // Plane 3 slab read/write over SHM transport
+        let desc = transport.write_slab_shared(0, 0, b"slab-data", 1).unwrap();
+        assert_eq!(transport.read_slab_shared(&desc).unwrap(), b"slab-data");
+
+        // Explicit local epoch bump in SHM mode updates transport epoch & returns Some(4)
+        assert_eq!(transport.sync_or_bump_epoch(Some(4)), Some(4));
+        assert_eq!(transport.session_epoch(), 4);
+        assert_eq!(transport.sync_or_bump_epoch(Some(4)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_transport_framing_timeout_and_rejection() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let (a, b) = UnixStream::pair().unwrap();
+        a.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+        b.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+
+        let mut peer = BinaryStream::Unix(a);
+        let mut transport = HyperBusTransport::from_binary_stream(
+            BinaryStream::Unix(b),
+            2,
+            HBUS_CAP_CONTROL,
+            8,
+            "test_unix_loopback",
+        );
+
+        assert!(transport.is_vsock_fallback());
+        assert_eq!(transport.fallback_reason(), "test_unix_loopback");
+        assert!(transport.write_slab_shared(0, 0, b"x", 0).is_err());
+
+        // Timeout on empty stream returns Ok(None)
+        assert!(transport.recv_frame(1).unwrap().is_none());
+
+        // Valid frame round-trip replenishes credits on stream
+        let f = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HELLO, 7, 2, b"hi".to_vec(), 0);
+        peer.write_frame(&f).unwrap();
+        let got = transport.recv_frame(1).unwrap().unwrap();
+        assert_eq!(got.payload, b"hi");
+        assert_eq!(transport.available_credits(), 8);
+
+        // Unauthorized channel rejected
+        let bad_cap = HBusRpcFrame::new(HBUS_CHAN_SYS_EXEC, EXEC_OP_RUN, 8, 2, b"cmd".to_vec(), 0);
+        peer.write_frame(&bad_cap).unwrap();
+        assert!(transport.recv_frame(1).is_err());
+
+        // Stale epoch rejected, then explicit bump accepts new epoch
+        let bumped = transport.sync_or_bump_epoch(Some(5));
+        assert_eq!(bumped, Some(5));
+        let stale = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT, 9, 2, vec![], 0);
+        peer.write_frame(&stale).unwrap();
+        assert!(transport.recv_frame(1).is_err());
+
+        let fresh = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT, 10, 5, b"ok".to_vec(), 0);
+        peer.write_frame(&fresh).unwrap();
+        assert_eq!(transport.recv_frame(1).unwrap().unwrap().payload, b"ok");
+
+        // Fallback telemetry works without BAR2
+        let snap = TelemetrySnapshot::empty(5);
+        assert_eq!(transport.publish_telemetry(&snap, None).unwrap(), 2);
+        let (ts, _) = transport.read_telemetry().unwrap();
+        assert!(ts.vsock_fallback_active);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_hex_u16_parses_sysfs_pci_ids() {
+        let dir = std::env::temp_dir().join(format!("hbus-hex-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("vendor");
+        std::fs::write(&f, "0x4859\n").unwrap();
+        assert_eq!(read_hex_u16(&f), Some(0x4859));
+        std::fs::write(&f, "0X0300").unwrap();
+        assert_eq!(read_hex_u16(&f), Some(0x0300));
+        std::fs::write(&f, "not-hex").unwrap();
+        assert_eq!(read_hex_u16(&f), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

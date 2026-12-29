@@ -24,3 +24,13 @@ impl ServiceController {
         ServiceController
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_controller_marker_constructs() {
+        let _sc = ServiceController::new();
+    }
+}

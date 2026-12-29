@@ -17,10 +17,13 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use crate::commands::common::shell::execute_command;
+//! use infiniservice::commands::common::shell::execute_command;
 //!
+//! # fn main() -> anyhow::Result<()> {
 //! let output = execute_command("apt", &["list", "--upgradable"])?;
 //! println!("Available updates: {}", output);
+//! # Ok(())
+//! # }
 //! ```
 
 use anyhow::{Result, anyhow};
@@ -98,4 +101,41 @@ pub fn command_exists(cmd: &str) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execute_command_returns_stdout_on_success() {
+        let out = execute_command("echo", &["hello-shell"]).unwrap();
+        assert_eq!(out.trim(), "hello-shell");
+    }
+
+    #[test]
+    fn execute_command_returns_err_on_nonzero_exit_and_missing_binary() {
+        assert!(execute_command("sh", &["-c", "echo fail >&2; exit 2"]).is_err());
+        assert!(execute_command("__definitely_missing_binary_infinibay__", &[]).is_err());
+    }
+
+    #[test]
+    fn execute_command_allow_failure_captures_stdout_or_stderr() {
+        let out = execute_command_allow_failure("sh", &["-c", "echo out-ok; exit 1"]).unwrap();
+        assert_eq!(out.trim(), "out-ok");
+
+        let err_out =
+            execute_command_allow_failure("sh", &["-c", "echo err-only >&2; exit 3"]).unwrap();
+        assert_eq!(err_out.trim(), "err-only");
+
+        assert!(
+            execute_command_allow_failure("__definitely_missing_binary_infinibay__", &[]).is_none()
+        );
+    }
+
+    #[test]
+    fn command_exists_detects_sh_and_rejects_missing() {
+        assert!(command_exists("sh"));
+        assert!(!command_exists("__definitely_missing_binary_infinibay__"));
+    }
 }

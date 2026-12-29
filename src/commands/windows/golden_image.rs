@@ -10,7 +10,7 @@
 //! eventually fail; the design choice (Fase 5 plan, open question #3) is
 //! to document this rather than auto-slmgr /rearm.
 
-use super::super::CleanupLevel;
+use crate::commands::CleanupLevel;
 use anyhow::{Context, Result};
 use log::{info, warn};
 use std::process::Command;
@@ -39,65 +39,57 @@ const SYSPREP_UNATTEND_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </unattend>
 "#;
 
-pub async fn prepare(
+fn build_cleanup_steps(
     cleanup_level: CleanupLevel,
     sanitize_user_data: bool,
-    shutdown_after: bool,
-) -> Result<(String, String, Option<serde_json::Value>)> {
-    let mut log = String::new();
-    let mut warnings = String::new();
-
-    macro_rules! step {
-        ($label:expr, $script:expr) => {{
-            let label: &str = $label;
-            let script: &str = $script;
-            info!("[golden-image] step: {}", label);
-            log.push_str(&format!("\n=== {} ===\n", label));
-            match run_powershell(script) {
-                Ok(out) => {
-                    log.push_str(&out);
-                }
-                Err(e) => {
-                    let msg = format!("[warn] {}: {}\n", label, e);
-                    warn!("{}", msg.trim());
-                    warnings.push_str(&msg);
-                }
-            }
-        }};
-    }
-
-    step!("Stop Windows Update service + purge download cache",
-        "Stop-Service wuauserv -Force -ErrorAction SilentlyContinue; \
-         if (Test-Path \"$env:windir\\SoftwareDistribution\\Download\") { \
-           Get-ChildItem \"$env:windir\\SoftwareDistribution\\Download\" -Recurse -Force -ErrorAction SilentlyContinue | \
-             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }");
-
-    step!("Clear temp directories",
-        "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \
-           \"$env:TEMP\\*\", \"$env:windir\\Temp\\*\", \"$env:windir\\Prefetch\\*\"");
-
-    step!("Clear event logs",
-        "wevtutil el | ForEach-Object { try { wevtutil cl \"$_\" } catch { } }");
+) -> Vec<(&'static str, String)> {
+    let mut steps: Vec<(&'static str, String)> = vec![
+        (
+            "Stop Windows Update service + purge download cache",
+            "Stop-Service wuauserv -Force -ErrorAction SilentlyContinue; \
+             if (Test-Path \"$env:windir\\SoftwareDistribution\\Download\") { \
+               Get-ChildItem \"$env:windir\\SoftwareDistribution\\Download\" -Recurse -Force -ErrorAction SilentlyContinue | \
+                 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue }"
+                .to_string(),
+        ),
+        (
+            "Clear temp directories",
+            "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \
+               \"$env:TEMP\\*\", \"$env:windir\\Temp\\*\", \"$env:windir\\Prefetch\\*\""
+                .to_string(),
+        ),
+        (
+            "Clear event logs",
+            "wevtutil el | ForEach-Object { try { wevtutil cl \"$_\" } catch { } }".to_string(),
+        ),
+    ];
 
     if matches!(cleanup_level, CleanupLevel::Standard | CleanupLevel::Deep) {
-        step!("Delete VSS shadow copies (restore points)",
-            "vssadmin delete shadows /all /quiet 2>$null; exit 0");
-
-        step!("Release DHCP lease and flush DNS",
-            "ipconfig /release | Out-Null; ipconfig /flushdns | Out-Null");
-
-        step!("Remove Terminal Server / RDP certificates",
+        steps.push((
+            "Delete VSS shadow copies (restore points)",
+            "vssadmin delete shadows /all /quiet 2>$null; exit 0".to_string(),
+        ));
+        steps.push((
+            "Release DHCP lease and flush DNS",
+            "ipconfig /release | Out-Null; ipconfig /flushdns | Out-Null".to_string(),
+        ));
+        steps.push((
+            "Remove Terminal Server / RDP certificates",
             "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue \
-               'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\RCM\\Certificate'");
+               'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\RCM\\Certificate'"
+                .to_string(),
+        ));
     }
 
     if matches!(cleanup_level, CleanupLevel::Deep) {
-        step!("Compact NTFS (deep)",
-            "compact.exe /c /s:$env:windir /i /q 2>$null; exit 0");
+        steps.push((
+            "Compact NTFS (deep)",
+            "compact.exe /c /s:$env:windir /i /q 2>$null; exit 0".to_string(),
+        ));
     }
 
     if sanitize_user_data {
-        step!(
+        steps.push((
             "Delete non-built-in user profiles",
             "Get-CimInstance -ClassName Win32_UserProfile | \
                Where-Object { -not $_.Special -and \
@@ -106,15 +98,55 @@ pub async fn prepare(
                               $_.LocalPath -notmatch '\\\\Guest$' -and \
                               $_.LocalPath -notmatch '\\\\WDAGUtilityAccount$' } | \
                ForEach-Object { try { $_ | Remove-CimInstance } catch { } }"
-        );
+                .to_string(),
+        ));
     }
 
-    step!("Write sysprep unattend.xml",
-        &format!(
+    steps.push((
+        "Write sysprep unattend.xml",
+        format!(
             "$dir = 'C:\\sysprep'; if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir | Out-Null }}; \
              Set-Content -Path 'C:\\sysprep\\unattend.xml' -Value @'\n{}\n'@ -Encoding UTF8",
             SYSPREP_UNATTEND_XML
-        ));
+        ),
+    ));
+
+    steps
+}
+
+fn build_sysprep_command(shutdown_after: bool) -> (&'static str, String) {
+    let post_action = if shutdown_after { "/shutdown" } else { "/quit" };
+    let sysprep_cmd = format!(
+        "Start-Process -FilePath 'C:\\Windows\\System32\\Sysprep\\sysprep.exe' \
+         -ArgumentList '/generalize','/oobe','{}','/quiet','/unattend:C:\\sysprep\\unattend.xml'",
+        post_action
+    );
+    (post_action, sysprep_cmd)
+}
+
+#[allow(dead_code)]
+pub async fn prepare(
+    cleanup_level: CleanupLevel,
+    sanitize_user_data: bool,
+    shutdown_after: bool,
+) -> Result<(String, String, Option<serde_json::Value>)> {
+    let mut log = String::new();
+    let mut warnings = String::new();
+
+    for (label, script) in build_cleanup_steps(cleanup_level, sanitize_user_data) {
+        info!("[golden-image] step: {}", label);
+        log.push_str(&format!("\n=== {} ===\n", label));
+        match run_powershell(&script) {
+            Ok(out) => {
+                log.push_str(&out);
+            }
+            Err(e) => {
+                let msg = format!("[warn] {}: {}\n", label, e);
+                warn!("{}", msg.trim());
+                warnings.push_str(&msg);
+            }
+        }
+    }
 
     // Trigger sysprep. /generalize resets SID and machine-specific state;
     // /oobe drops the guest back into OOBE; /shutdown (or /quit) controls
@@ -123,12 +155,7 @@ pub async fn prepare(
     // We spawn-and-detach — sysprep tears down processes including this
     // agent, so we must let the host detect shutdown via infinization
     // lifecycle events rather than waiting for a reply here.
-    let post_action = if shutdown_after { "/shutdown" } else { "/quit" };
-    let sysprep_cmd = format!(
-        "Start-Process -FilePath 'C:\\Windows\\System32\\Sysprep\\sysprep.exe' \
-         -ArgumentList '/generalize','/oobe','{}','/quiet','/unattend:C:\\sysprep\\unattend.xml'",
-        post_action
-    );
+    let (post_action, sysprep_cmd) = build_sysprep_command(shutdown_after);
     info!("[golden-image] launching sysprep: {}", post_action);
     log.push_str(&format!("\n=== Launch sysprep ({}) ===\n", post_action));
     match run_powershell(&sysprep_cmd) {
@@ -180,4 +207,43 @@ fn run_powershell(script: &str) -> Result<String> {
         combined.push_str(&stderr);
     }
     Ok(combined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysprep_unattend_xml_contains_no_baked_credentials_and_skips_oobe() {
+        assert!(SYSPREP_UNATTEND_XML.contains("<SkipMachineOOBE>true</SkipMachineOOBE>"));
+        assert!(SYSPREP_UNATTEND_XML.contains("<SkipUserOOBE>true</SkipUserOOBE>"));
+        assert!(!SYSPREP_UNATTEND_XML.contains("Password"));
+        assert!(!SYSPREP_UNATTEND_XML.contains("AutoLogon"));
+    }
+
+    #[test]
+    fn windows_cleanup_steps_match_level_and_sanitize_flags() {
+        let min_steps = build_cleanup_steps(CleanupLevel::Minimal, false);
+        assert_eq!(min_steps.len(), 4);
+        assert!(!min_steps.iter().any(|(l, _)| l.contains("VSS")));
+        assert!(!min_steps.iter().any(|(l, _)| l.contains("Compact NTFS")));
+        assert!(!min_steps.iter().any(|(l, _)| l.contains("user profiles")));
+
+        let deep_steps = build_cleanup_steps(CleanupLevel::Deep, true);
+        assert_eq!(deep_steps.len(), 9);
+        assert!(deep_steps.iter().any(|(l, _)| l.contains("VSS")));
+        assert!(deep_steps.iter().any(|(l, _)| l.contains("Compact NTFS")));
+        assert!(deep_steps.iter().any(|(l, _)| l.contains("user profiles")));
+    }
+
+    #[test]
+    fn sysprep_command_switches_between_shutdown_and_quit() {
+        let (act1, cmd1) = build_sysprep_command(true);
+        assert_eq!(act1, "/shutdown");
+        assert!(cmd1.contains("'/generalize','/oobe','/shutdown','/quiet'"));
+
+        let (act2, cmd2) = build_sysprep_command(false);
+        assert_eq!(act2, "/quit");
+        assert!(cmd2.contains("'/generalize','/oobe','/quit','/quiet'"));
+    }
 }

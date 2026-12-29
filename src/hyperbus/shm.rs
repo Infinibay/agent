@@ -858,6 +858,17 @@ impl LiveHBusRegion {
         Ok(())
     }
 
+    /// Locally publish a strictly higher epoch into shared memory and immediately resync
+    /// this region's cursors, credits, and epoch (used on guest-detected `vm.fork()` / VMGENID).
+    pub fn apply_local_epoch_bump(&mut self, new_epoch: u64) -> Option<u64> {
+        if self.base.is_null() || new_epoch <= self.layout.session_epoch {
+            return None;
+        }
+        self.atomic_u64(HBUS_LIVE_HOST_EPOCH_OFF)
+            .store(new_epoch, Ordering::Release);
+        self.sync_session_epoch()
+    }
+
     // ------------------------------------------------------------------------
     // Plane 1: Release/Acquire-fenced Seqlock Telemetry (0 VM-exits)
     // ------------------------------------------------------------------------
@@ -1232,5 +1243,144 @@ impl Drop for LiveHBusRegion {
                 self.fd = -1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_page_empty_publish_and_retry_limits() {
+        let mut page = TelemetryPage::new(4);
+        assert_eq!(page.page_bytes(), HBUS_TELEMETRY_PAGE_BYTES);
+        assert_eq!(page.current_seq(), 0);
+        assert_eq!(page.session_epoch(), 4);
+
+        let snap = TelemetrySnapshot::empty(4);
+        let ext = ExtendedTelemetry {
+            cpu_usage_ppm: 500_000,
+            active_users: 1,
+            mem_total_kb: 1024,
+            mem_used_kb: 512,
+            disk_total_mb: 10_000,
+            disk_free_mb: 5_000,
+            heartbeat_monotonic_ns: 99,
+            primary_ipv4_be: 0x0A00_0001,
+            net_ifaces_up: 1,
+            process_count: 10,
+            listening_ports: 2,
+            vmgenid_counter: 3,
+        };
+        page.publish(&snap, Some(&ext));
+        assert_eq!(page.total_publishes, 1);
+        let (got_snap, got_ext) = page.read_consistent().unwrap();
+        assert_eq!(got_snap.seq, 2);
+        assert_eq!(got_snap.session_epoch, 4);
+        assert_eq!(got_ext, ext);
+
+        page.inject_torn_reads(2);
+        assert!(page.read_consistent().is_ok());
+        assert_eq!(page.total_retries, 2);
+
+        page.inject_torn_reads(3);
+        assert!(page.read_consistent().is_err());
+    }
+
+    #[test]
+    fn spsc_ring_wraparound_full_empty_and_validation() {
+        assert!(SpscRpcRing::create(1, 128, 1, HBUS_CAP_CONTROL, 10).is_err());
+        assert!(SpscRpcRing::create(4, 16, 1, HBUS_CAP_CONTROL, 10).is_err());
+        assert!(SpscRpcRing::create(4, 128, 0, HBUS_CAP_CONTROL, 10).is_err());
+
+        let mut ring = SpscRpcRing::create(2, 64, 1, HBUS_CAP_CONTROL, 10).unwrap();
+        assert!(ring.is_empty());
+        assert!(!ring.is_full());
+        assert_eq!(ring.free_slots(), 2);
+        assert!(ring.try_pop_validated(HBUS_CAP_CONTROL, 1).is_err());
+
+        // Oversized payload rejected (> 32 B)
+        let big = HBusRpcFrame::new(HBUS_CHAN_CONTROL, 1, 1, 1, vec![0u8; 33], 0);
+        assert!(ring.push(&big).is_err());
+
+        // Fill capacity (2 slots), reject 3rd push
+        let f1 = HBusRpcFrame::new(HBUS_CHAN_CONTROL, 1, 1, 1, b"one".to_vec(), 0);
+        let f2 = HBusRpcFrame::new(HBUS_CHAN_CONTROL, 1, 2, 1, b"two".to_vec(), 0);
+        assert_eq!(ring.push(&f1).unwrap(), 0);
+        assert_eq!(ring.push(&f2).unwrap(), 1);
+        assert!(ring.is_full());
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.free_slots(), 0);
+        assert!(ring.push(&f1).is_err());
+
+        // Pop both and wrap around slot indices
+        assert_eq!(ring.try_pop_validated(HBUS_CAP_CONTROL, 1).unwrap().payload, b"one");
+        assert_eq!(ring.try_pop_validated(HBUS_CAP_CONTROL, 1).unwrap().payload, b"two");
+        assert_eq!(ring.available_credits(), 8);
+        ring.replenish_credits(2);
+        assert_eq!(ring.available_credits(), 10);
+
+        let f3 = HBusRpcFrame::new(HBUS_CHAN_CONTROL, 1, 3, 1, b"three".to_vec(), 0);
+        assert_eq!(ring.push(&f3).unwrap(), 2);
+        assert_eq!(ring.try_pop_validated(HBUS_CAP_CONTROL, 1).unwrap().payload, b"three");
+
+        // Epoch bump must strictly increase
+        assert!(ring.bump_session_epoch(1).is_err());
+        assert!(ring.reset_for_new_epoch(1, 10).is_err());
+        ring.reset_for_new_epoch(2, 50).unwrap();
+        assert_eq!(ring.session_epoch(), 2);
+        assert_eq!(ring.available_credits(), 50);
+    }
+
+    #[test]
+    fn slab_arena_validation_exhaustion_and_stale_epoch() {
+        assert!(SlabArena::create(0, 4096, 1).is_err());
+        assert!(SlabArena::create(2, 1024, 1).is_err());
+        assert!(SlabArena::create(2, 4096, 0).is_err());
+
+        let mut arena = SlabArena::create(1, 4096, 3).unwrap();
+        assert!(arena.alloc_slab(4097, 0).is_err());
+
+        let mut d = arena.alloc_slab(16, 0).unwrap();
+        assert_eq!(arena.available_slabs(), 0);
+        assert!(arena.alloc_slab(16, 0).is_err());
+
+        arena.write_slab(&mut d, b"abc").unwrap();
+        assert_eq!(arena.read_slab(&d).unwrap(), b"abc");
+
+        let mut stale = d;
+        stale.session_epoch = 2;
+        assert!(arena.read_slab(&stale).is_err());
+        assert!(arena.write_slab(&mut stale, b"x").is_err());
+
+        let mut oob = d;
+        oob.slab_id = 9;
+        assert!(arena.free_slab(&oob).is_err());
+
+        arena.free_slab(&d).unwrap();
+        assert_eq!(arena.available_slabs(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_hbus_region_caps_clamp_and_local_epoch_bump() {
+        let layout = HBusMemfdLayout::compute(2, 8, 256, 2, 4096).unwrap();
+        let mut region = LiveHBusRegion::create_memfd(layout, HBUS_CAP_CONTROL, 16).unwrap();
+        assert_eq!(region.granted_caps(), HBUS_CAP_CONTROL);
+
+        // set_granted_caps cannot escalate beyond max_caps
+        region.set_granted_caps(HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC);
+        assert_eq!(region.granted_caps(), HBUS_CAP_CONTROL);
+
+        // attach_fd rejects invalid fd
+        assert!(LiveHBusRegion::attach_fd(-1, false, layout, HBUS_CAP_CONTROL, 16).is_err());
+
+        // Local epoch bump updates epoch, resets cursors, and returns Some(new_epoch)
+        let f = HBusRpcFrame::new(HBUS_CHAN_CONTROL, CTRL_OP_HEARTBEAT, 1, 2, b"hb".to_vec(), 0);
+        region.push_tx_rpc(&f).unwrap();
+        assert_eq!(region.apply_local_epoch_bump(2), None);
+        assert_eq!(region.apply_local_epoch_bump(5), Some(5));
+        assert_eq!(region.session_epoch(), 5);
+        assert!(region.pop_tx_rpc_validated(None, 1).unwrap().is_none());
     }
 }
