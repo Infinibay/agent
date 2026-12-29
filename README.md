@@ -1,15 +1,37 @@
-# Infiniservice
+<p align="center">
+  <a href="https://www.infinibay.net">
+    <img src="./docs/assets/banner.png" alt="InfiniService — Rust Guest Agent & HyperBus Bridge" width="100%" />
+  </a>
+</p>
 
-A multiplatform background service written in Rust that runs on Windows and Linux VMs to collect system information and communicate with the host via virtio-serial.
+<p align="center">
+  <a href="https://github.com/Infinibay/agent/releases/tag/v0.4.5"><img src="https://img.shields.io/badge/Release-v0.4.5-f59e0b?style=flat-square" alt="Release v0.4.5" /></a>
+  <img src="https://img.shields.io/badge/Language-Rust-ea580c?style=flat-square" alt="Rust" />
+  <img src="https://img.shields.io/badge/Security-HMAC--SHA256%20Fail--Closed-10b981?style=flat-square" alt="HMAC-SHA256 Fail-Closed" />
+  <img src="https://img.shields.io/badge/Tests-438%2F438%20PASS-6366f1?style=flat-square" alt="438 Tests Passing" />
+  <a href="https://github.com/Infinibay/Infinibay"><img src="https://img.shields.io/badge/Part%20of-Infinibay%20v0.1.8-0284c7?style=flat-square" alt="Part of Infinibay" /></a>
+  <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-334155?style=flat-square" alt="License AGPL-3.0" />
+</p>
+
+# InfiniService (`Infinibay/agent`)
+
+Lightweight, cross-platform Rust guest agent (`infiniservice`) and host **HyperBus** bridge (`hyperbus-bridge`) for Windows and Linux virtual desktops in [Infinibay](https://github.com/Infinibay/Infinibay).
+
+```mermaid
+flowchart LR
+  HOST["Infinibay Backend<br/>AgentMessageSigner (HMAC-SHA256)"] --> BRIDGE["hyperbus-bridge<br/>CID-Verified Socket Isolation"]
+  BRIDGE --> VSOCK["HyperBus Transport<br/>AF_VSOCK · SHM · VirtIO-Serial"]
+  VSOCK --> AGENT["infiniservice (Guest)<br/>Auth Verify · Metrics · Safe/Exec · Quiesce"]
+```
 
 ## Overview
 
-Infiniservice is designed to be installed on every VM in the Infinibay infrastructure. It operates as a lightweight background service that:
+InfiniService runs inside every Windows and Linux VM managed by Infinibay. It provides:
 
-- Collects system metrics and information
-- Communicates with the host system via virtio-serial
-- Runs continuously with configurable collection intervals
-- Supports both Windows and Linux platforms
+- **End-to-End Authenticated Control:** Fail-closed **HMAC-SHA256** signed envelopes with replay-nonce protection and per-VM derived keys across all privileged execution channels.
+- **HyperBus Transport:** High-throughput framed communication over `AF_VSOCK`, shared memory, and VirtIO-serial, bridged by `hyperbus-bridge` with strict hypervisor-verified CID → VM UUID isolation.
+- **Rich Telemetry & Auto-Checks:** Real-time CPU, RAM, disk, network, process, security, and update metrics across Ubuntu/Debian (`apt`), Fedora/RHEL (`dnf`), Arch (`pacman`), openSUSE (`zypper`), and Windows.
+- **Safe Remote Operations:** Direct process execution (no shell injection), filesystem quiesce/thaw for consistent snapshots, Windows Session-0 window geometry & Active Directory domain join, and circuit-breaker fault tolerance.
 
 ## Linux Command Support
 
