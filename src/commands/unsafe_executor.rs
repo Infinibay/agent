@@ -1,6 +1,6 @@
 //! Unsafe command executor for raw command execution without restrictions
 
-use super::{UnsafeCommandRequest, CommandResponse, create_response};
+use super::{command_program, create_response, CommandResponse, UnsafeCommandRequest};
 use crate::os_detection::get_os_info;
 use anyhow::{Result, Context};
 use log::{warn, error, debug};
@@ -121,6 +121,60 @@ impl UnsafeCommandExecutor {
         s.replace("'", "'\\''")
     }
 
+    /// Format a redacted summary of a raw command for `warn!` audit logs
+    /// (program name + byte length only; never logs full command arguments/secrets).
+    pub(crate) fn redacted_command_summary(raw_command: &str) -> String {
+        format!(
+            "program={}, len={} bytes",
+            command_program(raw_command),
+            raw_command.len()
+        )
+    }
+
+    /// Validate a `run_as` username: rejects leading `-` (prevents `su` option injection)
+    /// and restricts characters to ASCII alphanumeric, `_`, and `-`.
+    pub(crate) fn validate_run_as_username(user: &str) -> Result<(), String> {
+        if user.starts_with('-') {
+            return Err(format!(
+                "Invalid username: {}. Username must not start with '-'.",
+                user
+            ));
+        }
+        if !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!(
+                "Invalid username: {}. Username can only contain ASCII alphanumeric characters, underscores, and hyphens.",
+                user
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build the `su` command for Unix user switching with `--` argument separation
+    /// before the username.
+    pub(crate) fn build_su_command(
+        shell_cmd: &str,
+        shell_args: &[&str],
+        raw_command: &str,
+        user: &str,
+    ) -> Command {
+        let escaped_command = Self::escape_for_shell(raw_command);
+        let full_cmd = format!(
+            "{} {} '{}'",
+            shell_cmd,
+            shell_args.join(" "),
+            escaped_command
+        );
+        let mut su_cmd = Command::new("su");
+        su_cmd.arg("-c");
+        su_cmd.arg(&full_cmd);
+        su_cmd.arg("--");
+        su_cmd.arg(user);
+        su_cmd
+    }
+
     /// Execute an unsafe command request
     /// WARNING: This executes raw commands without any validation or sanitization
     pub async fn execute(&self, request: UnsafeCommandRequest) -> Result<CommandResponse> {
@@ -128,7 +182,10 @@ impl UnsafeCommandExecutor {
 
         warn!("⚠️ UNSAFE COMMAND EXECUTION STARTED");
         warn!("⚠️ Command ID: {}", request.id);
-        warn!("⚠️ Raw command: {}", request.raw_command);
+        warn!(
+            "⚠️ Raw command: {}",
+            Self::redacted_command_summary(&request.raw_command)
+        );
         warn!("⚠️ Shell: {:?}", request.shell);
         warn!("⚠️ Working directory: {:?}", request.working_dir);
         warn!("⚠️ Run as user: {:?}", request.run_as);
@@ -144,13 +201,12 @@ impl UnsafeCommandExecutor {
             if user != "root" && user != "system" && !user.is_empty() {
                 warn!("⚠️ Running command as user: {}", user);
 
-                // Validate username (alphanumeric, underscore, hyphen only)
-                if !user.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+                if let Err(err_msg) = Self::validate_run_as_username(user) {
                     return Ok(create_response(
                         request.id,
                         false,
                         String::new(),
-                        format!("Invalid username: {}. Username can only contain alphanumeric characters, underscores, and hyphens.", user),
+                        err_msg,
                         Some(1),
                         "unsafe",
                         start_time.elapsed(),
@@ -158,22 +214,28 @@ impl UnsafeCommandExecutor {
                     ));
                 }
 
-                // Build the command with user switching using su -c
-                // Format: su -c 'shell shell_args '\''escaped_command'\''' username
-                let escaped_command = Self::escape_for_shell(&request.raw_command);
-                let full_cmd = format!("{} {} '{}'",
-                    shell_cmd,
-                    shell_args.join(" "),
-                    escaped_command
-                );
+                #[cfg(target_os = "windows")]
+                {
+                    return Ok(create_response(
+                        request.id,
+                        false,
+                        String::new(),
+                        format!(
+                            "run_as user switching ('{}') is not supported on Windows",
+                            user
+                        ),
+                        Some(1),
+                        "unsafe",
+                        start_time.elapsed(),
+                        None,
+                    ));
+                }
 
-                debug!("Constructed su command: su -c '{}' {}", full_cmd, user);
-
-                let mut su_cmd = Command::new("su");
-                su_cmd.arg("-c");
-                su_cmd.arg(&full_cmd);
-                su_cmd.arg(user);
-                su_cmd
+                #[cfg(not(target_os = "windows"))]
+                {
+                    debug!("Constructed su command: su -c <redacted> -- {}", user);
+                    Self::build_su_command(shell_cmd, &shell_args, &request.raw_command, user)
+                }
             } else {
                 // root/system - execute directly without su
                 let mut c = Command::new(shell_cmd);
@@ -192,6 +254,9 @@ impl UnsafeCommandExecutor {
             c.arg(&request.raw_command);
             c
         };
+
+        // Never leak the agent's HMAC shared secret to spawned commands.
+        cmd.env_remove("INFINISERVICE_SHARED_SECRET");
         
         // Set working directory if specified
         if let Some(working_dir) = &request.working_dir {
@@ -208,7 +273,7 @@ impl UnsafeCommandExecutor {
         if let Some(env_vars) = &request.env_vars {
             for (key, value) in env_vars {
                 cmd.env(key, value);
-                debug!("Set environment variable: {}={}", key, value);
+                debug!("Set environment variable: {} (len={})", key, value.len());
             }
         }
         
@@ -264,10 +329,14 @@ impl UnsafeCommandExecutor {
     }
     
     /// Execute command without timeout
-    async fn execute_without_timeout(&self, mut cmd: Command) -> Result<(String, String, i32)> {
+    async fn execute_without_timeout(&self, cmd: Command) -> Result<(String, String, i32)> {
         debug!("Executing command without timeout");
-        
-        let output = cmd.output()
+
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        tokio_cmd.kill_on_drop(true);
+        let output = tokio_cmd
+            .output()
+            .await
             .context("Failed to execute command")?;
         
         let stdout = decode_windows_output(&output.stdout);
@@ -290,8 +359,14 @@ impl UnsafeCommandExecutor {
            .stderr(Stdio::piped())
            .stdin(Stdio::null());
         
-        // Spawn the child process using tokio
-        let child = tokio::process::Command::from(cmd)
+        // Spawn the child process using tokio with kill_on_drop and process-group isolation
+        let mut tokio_cmd = tokio::process::Command::from(cmd);
+        tokio_cmd.kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            tokio_cmd.process_group(0);
+        }
+        let child = tokio_cmd
             .spawn()
             .context("Failed to spawn command")?;
         
@@ -320,29 +395,28 @@ impl UnsafeCommandExecutor {
                 Err(e)
             },
             Err(_) => {
-                // Timeout occurred, try to kill the process
-                warn!("Command timed out after {:?}, attempting to kill process PID {}", timeout, pid);
+                // Timeout occurred: `child` was dropped with `kill_on_drop(true)`.
+                // Also terminate the entire process group / tree so grandchildren never leak.
+                warn!("Command timed out after {:?}, terminating process group PID {}", timeout, pid);
                 
-                // Try to kill the process using the PID we saved earlier
                 if pid > 0 {
                     #[cfg(unix)]
                     {
-                        let _ = std::process::Command::new("kill")
-                            .arg("-TERM")
-                            .arg(pid.to_string())
-                            .output();
+                        let pgid = -(pid as libc::pid_t);
+                        unsafe {
+                            libc::kill(pgid, libc::SIGTERM);
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        let _ = std::process::Command::new("kill")
-                            .arg("-KILL")
-                            .arg(pid.to_string())
-                            .output();
+                        unsafe {
+                            libc::kill(pgid, libc::SIGKILL);
+                        }
                     }
                     
                     #[cfg(windows)]
                     {
-                        // On Windows, we need to use taskkill with the PID
+                        // /T terminates the child process tree as well as the root PID
                         let _ = std::process::Command::new("taskkill")
-                            .args(&["/PID", &pid.to_string(), "/F"])
+                            .args(["/PID", &pid.to_string(), "/T", "/F"])
                             .output();
                     }
                 }
@@ -359,7 +433,10 @@ pub fn audit_unsafe_command(request: &UnsafeCommandRequest) {
     warn!("===== UNSAFE COMMAND AUDIT LOG =====");
     warn!("Timestamp: {}", chrono::Utc::now().to_rfc3339());
     warn!("Command ID: {}", request.id);
-    warn!("Raw Command: {}", request.raw_command);
+    warn!(
+        "Raw Command: {}",
+        UnsafeCommandExecutor::redacted_command_summary(&request.raw_command)
+    );
     warn!("Shell: {:?}", request.shell);
     warn!("Working Dir: {:?}", request.working_dir);
     warn!("Timeout: {:?} seconds", request.timeout);
@@ -491,5 +568,52 @@ mod tests {
             "Command should timeout in ~1 second, but took {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn run_as_rejects_leading_hyphen_and_builds_su_with_double_dash() {
+        assert!(UnsafeCommandExecutor::validate_run_as_username("-s").is_err());
+        assert!(UnsafeCommandExecutor::validate_run_as_username("--login").is_err());
+        assert!(UnsafeCommandExecutor::validate_run_as_username("bad user").is_err());
+        assert!(UnsafeCommandExecutor::validate_run_as_username("alice_01").is_ok());
+        assert!(UnsafeCommandExecutor::validate_run_as_username("dev-user").is_ok());
+
+        let su = UnsafeCommandExecutor::build_su_command("sh", &["-c"], "echo hi", "alice");
+        let args: Vec<String> = su
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(su.get_program().to_string_lossy(), "su");
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "-c");
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "alice");
+    }
+
+    #[test]
+    fn redacted_command_summary_omits_arguments_and_secrets() {
+        let raw = "mysql -u root -pSuperSecretPass123 --host 10.0.0.1";
+        let summary = UnsafeCommandExecutor::redacted_command_summary(raw);
+        assert!(summary.contains("program=mysql"));
+        assert!(summary.contains(&format!("len={} bytes", raw.len())));
+        assert!(!summary.contains("SuperSecretPass123"));
+        assert!(!summary.contains("10.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn run_as_leading_hyphen_is_rejected_by_execute() {
+        let executor = UnsafeCommandExecutor::new();
+        let req = UnsafeCommandRequest {
+            id: "test-run-as-flag".to_string(),
+            raw_command: "whoami".to_string(),
+            shell: Some("sh".to_string()),
+            timeout: Some(5),
+            working_dir: None,
+            env_vars: None,
+            run_as: Some("-s".to_string()),
+        };
+        let resp = executor.execute(req).await.unwrap();
+        assert!(!resp.success);
+        assert!(resp.stderr.contains("must not start with '-'"));
     }
 }

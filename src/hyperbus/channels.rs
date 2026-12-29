@@ -788,10 +788,11 @@ pub enum QuiesceState {
 /// matching `QuiesceHandshake` in `hyperion/src/hyperbus.dm`.
 pub struct QuiesceHandshake {
     state: QuiesceState,
-    active_req_id: u64,
+    active_freeze_id: u64,
     started_at_ns: u64,
     frozen_at_ns: u64,
     timeout_ms: u64,
+    frozen_mount_paths: Vec<String>,
     pub freeze_duration_us: u64,
 }
 
@@ -805,10 +806,11 @@ impl QuiesceHandshake {
     pub fn new() -> Self {
         Self {
             state: QuiesceState::Running,
-            active_req_id: 0,
+            active_freeze_id: 0,
             started_at_ns: 0,
             frozen_at_ns: 0,
             timeout_ms: 0,
+            frozen_mount_paths: Vec::new(),
             freeze_duration_us: 0,
         }
     }
@@ -817,9 +819,52 @@ impl QuiesceHandshake {
         self.state as u32
     }
 
+    pub fn active_freeze_id(&self) -> u64 {
+        self.active_freeze_id
+    }
+
+    pub fn frozen_mount_paths(&self) -> &[String] {
+        &self.frozen_mount_paths
+    }
+
+    pub fn record_frozen_mount(&mut self, mount_path: String) {
+        self.frozen_mount_paths.push(mount_path);
+    }
+
+    /// Thaw all recorded frozen mount paths in reverse order (LIFO).
+    /// Returns any `(mount_path, error_string)` failures while ensuring every
+    /// mount is attempted and cleared from `frozen_mount_paths`.
+    pub fn thaw_all_frozen_mounts(&mut self) -> Vec<(String, String)> {
+        let mounts: Vec<String> = self.frozen_mount_paths.drain(..).rev().collect();
+        let mut errs = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            for mp in mounts {
+                if let Err(e) = Self::execute_os_thaw(&mp) {
+                    log::error!("Quiesce FITHAW({}) failed: {}", mp, e);
+                    errs.push((mp, e.to_string()));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mounts;
+        }
+        errs
+    }
+
+    /// Abort an in-progress freeze (e.g. if a mount's `FIFREEZE` failed),
+    /// thawing any mounts frozen so far and returning to `Running`.
+    pub fn abort_freeze(&mut self) -> Vec<(String, String)> {
+        let errs = self.thaw_all_frozen_mounts();
+        self.state = QuiesceState::Running;
+        self.active_freeze_id = 0;
+        errs
+    }
+
     pub fn request_freeze(
         &mut self,
-        req_id: u64,
+        freeze_id: u64,
         timeout_ms: u64,
         now_ns: u64,
         granted_caps: u64,
@@ -834,15 +879,16 @@ impl QuiesceHandshake {
             return Err(anyhow!("quiesce freeze rejected: guest not in Running state"));
         }
         self.state = QuiesceState::Freezing;
-        self.active_req_id = req_id;
+        self.active_freeze_id = freeze_id;
         self.started_at_ns = now_ns;
         self.timeout_ms = timeout_ms;
+        self.frozen_mount_paths.clear();
         Ok(())
     }
 
-    pub fn ack_frozen(&mut self, req_id: u64, now_ns: u64) -> Result<u64> {
-        if req_id != self.active_req_id {
-            return Err(anyhow!("quiesce req_id mismatch"));
+    pub fn ack_frozen(&mut self, freeze_id: u64, now_ns: u64) -> Result<u64> {
+        if freeze_id != self.active_freeze_id {
+            return Err(anyhow!("quiesce freeze_id mismatch"));
         }
         if self.state != QuiesceState::Freezing {
             return Err(anyhow!("unexpected ack_frozen outside Freezing state"));
@@ -850,6 +896,7 @@ impl QuiesceHandshake {
         let elapsed_ns = now_ns.saturating_sub(self.started_at_ns);
         let budget_ns = self.timeout_ms * 1_000_000;
         if elapsed_ns > budget_ns {
+            let _ = self.thaw_all_frozen_mounts();
             self.state = QuiesceState::Failed;
             return Err(anyhow!("quiesce freeze exceeded sub-second timeout budget"));
         }
@@ -859,9 +906,9 @@ impl QuiesceHandshake {
         Ok(self.freeze_duration_us)
     }
 
-    pub fn request_thaw(&mut self, req_id: u64) -> Result<()> {
-        if req_id != self.active_req_id {
-            return Err(anyhow!("quiesce req_id mismatch"));
+    pub fn request_thaw(&mut self, freeze_id: u64) -> Result<()> {
+        if freeze_id != self.active_freeze_id {
+            return Err(anyhow!("quiesce freeze_id mismatch"));
         }
         if self.state != QuiesceState::Frozen {
             return Err(anyhow!("cannot thaw: guest not Frozen"));
@@ -870,21 +917,25 @@ impl QuiesceHandshake {
         Ok(())
     }
 
-    pub fn ack_thawed(&mut self, req_id: u64) -> Result<()> {
-        if req_id != self.active_req_id {
-            return Err(anyhow!("quiesce req_id mismatch"));
+    pub fn ack_thawed(&mut self, freeze_id: u64) -> Result<()> {
+        if freeze_id != self.active_freeze_id {
+            return Err(anyhow!("quiesce freeze_id mismatch"));
         }
         if self.state != QuiesceState::Thawing {
             return Err(anyhow!("unexpected ack_thawed outside Thawing state"));
+        }
+        if !self.frozen_mount_paths.is_empty() {
+            let _ = self.thaw_all_frozen_mounts();
         }
         self.state = QuiesceState::Running;
         Ok(())
     }
 
     pub fn check_timeout(&mut self, now_ns: u64) -> bool {
-        if self.state == QuiesceState::Freezing {
+        if self.state == QuiesceState::Freezing || self.state == QuiesceState::Frozen {
             let elapsed_ns = now_ns.saturating_sub(self.started_at_ns);
             if elapsed_ns > self.timeout_ms * 1_000_000 {
+                let _ = self.thaw_all_frozen_mounts();
                 self.state = QuiesceState::Failed;
                 return true;
             }
@@ -928,6 +979,14 @@ impl QuiesceHandshake {
             ));
         }
         Ok(())
+    }
+}
+
+impl Drop for QuiesceHandshake {
+    fn drop(&mut self) {
+        if !self.frozen_mount_paths.is_empty() {
+            let _ = self.thaw_all_frozen_mounts();
+        }
     }
 }
 

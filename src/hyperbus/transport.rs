@@ -759,11 +759,11 @@ impl BinaryStream {
 
         // Drain payload before returning error if payload_len is within max bounds so stream stays aligned
         let plen = hdr.payload_len as usize;
-        if hdr.payload_len > HBUS_MAX_PAYLOAD_BYTES {
+        if hdr.payload_len > HBUS_VSOCK_MAX_PAYLOAD_BYTES {
             return Err(anyhow!(
-                "binary stream frame payload_len {} exceeds HBUS_MAX_PAYLOAD_BYTES ({})",
+                "binary stream frame payload_len {} exceeds HBUS_VSOCK_MAX_PAYLOAD_BYTES ({})",
                 hdr.payload_len,
-                HBUS_MAX_PAYLOAD_BYTES
+                HBUS_VSOCK_MAX_PAYLOAD_BYTES
             ));
         }
 
@@ -788,7 +788,7 @@ impl BinaryStream {
             hdr.session_epoch,
             expected_epoch,
             hdr.payload_len,
-            HBUS_MAX_PAYLOAD_BYTES,
+            HBUS_VSOCK_MAX_PAYLOAD_BYTES,
             granted_caps,
             req_cap,
             *credits,
@@ -856,6 +856,7 @@ pub struct HyperBusTransport {
     session_epoch: u64,
     granted_caps: u64,
     credits: u64,
+    max_credits: u64,
     next_req_id: AtomicU64,
     backend: TransportBackend,
     /// Local fallback telemetry page when running in `VsockFallback` mode (no BAR2)
@@ -920,6 +921,7 @@ impl HyperBusTransport {
                 session_epoch: cfg.initial_session_epoch,
                 granted_caps: cfg.granted_caps,
                 credits: cfg.initial_credits,
+                max_credits: cfg.initial_credits.max(1),
                 next_req_id: AtomicU64::new(1),
                 backend: TransportBackend::Stream(BinaryStream::Vsock(vsock)),
                 fallback_telemetry: TelemetryPage::new(cfg.initial_session_epoch),
@@ -940,6 +942,7 @@ impl HyperBusTransport {
                 session_epoch: cfg.initial_session_epoch,
                 granted_caps: cfg.granted_caps,
                 credits: cfg.initial_credits,
+                max_credits: cfg.initial_credits.max(1),
                 next_req_id: AtomicU64::new(1),
                 backend: TransportBackend::Stream(BinaryStream::WinVsock(vsock)),
                 fallback_telemetry: TelemetryPage::new(cfg.initial_session_epoch),
@@ -965,6 +968,7 @@ impl HyperBusTransport {
             session_epoch: epoch,
             granted_caps: caps,
             credits,
+            max_credits: credits.max(1),
             next_req_id: AtomicU64::new(1),
             backend: TransportBackend::Shm(region),
             fallback_telemetry: TelemetryPage::new(epoch),
@@ -985,6 +989,7 @@ impl HyperBusTransport {
             session_epoch,
             granted_caps,
             credits: initial_credits,
+            max_credits: initial_credits.max(1),
             next_req_id: AtomicU64::new(1),
             backend: TransportBackend::Stream(stream),
             fallback_telemetry: TelemetryPage::new(session_epoch),
@@ -1026,6 +1031,25 @@ impl HyperBusTransport {
         match &self.backend {
             TransportBackend::Shm(r) => r.available_credits(),
             TransportBackend::Stream(_) => self.credits,
+        }
+    }
+
+    /// Replenish flow-control credits after an inbound frame has been consumed/dispatched,
+    /// capped at `max_credits`.
+    pub fn replenish_credits(&mut self, delta: u64) {
+        match &mut self.backend {
+            TransportBackend::Shm(r) => {
+                let current = r.available_credits();
+                let room = self.max_credits.saturating_sub(current);
+                let grant = delta.min(room);
+                if grant > 0 {
+                    r.replenish_credits(grant);
+                }
+                self.credits = r.available_credits();
+            }
+            TransportBackend::Stream(_) => {
+                self.credits = self.credits.saturating_add(delta).min(self.max_credits);
+            }
         }
     }
 
@@ -1115,12 +1139,24 @@ impl HyperBusTransport {
                 }
                 region.pop_rx_rpc_validated(None, credit_cost)
             }
-            TransportBackend::Stream(stream) => stream.read_frame_validated(
-                self.session_epoch,
-                self.granted_caps,
-                &mut self.credits,
-                credit_cost,
-            ),
+            TransportBackend::Stream(stream) => {
+                let frame = stream.read_frame_validated(
+                    self.session_epoch,
+                    self.granted_caps,
+                    &mut self.credits,
+                    credit_cost,
+                )?;
+                // Stream transports (AF_VSOCK / UnixStream) rely on kernel socket backpressure
+                // and have no separate credit-grant wire frame; replenish credits once a frame
+                // is consumed so long-lived sessions never disconnect after `initial_credits` frames.
+                if frame.is_some() {
+                    self.credits = self
+                        .credits
+                        .saturating_add(credit_cost)
+                        .min(self.max_credits);
+                }
+                Ok(frame)
+            }
         }
     }
 

@@ -9,9 +9,34 @@
 //! - End-to-end `InfiniService` channel dispatch: `CONTROL`, `SYS_EXEC`, `INTROSPECTION` (PSI + sub-second quiesce),
 //!   `CLIPBOARD`/DnD, `CAP_MOUNT`, `SECRET_BROKER` (`LockedSecret` volatile zeroize), `PORT_HINT` (opt-in loopback/UID).
 
+use hmac::{Hmac, Mac};
 use infiniservice::config::Config;
 use infiniservice::hyperbus::*;
 use infiniservice::InfiniService;
+use sha2::Sha256;
+
+const TEST_HMAC_SECRET: &str = "hyperbus-integration-test-shared-secret-0123456789abcdef";
+
+fn sign_test_envelope(nonce: &str, payload: &str) -> Vec<u8> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let signing_input = format!("1\n{}\n{}\n{}", ts, nonce, payload);
+    let mut mac = Hmac::<Sha256>::new_from_slice(TEST_HMAC_SECRET.as_bytes()).unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+    serde_json::json!({
+        "type": "signed",
+        "v": 1,
+        "ts": ts,
+        "nonce": nonce,
+        "payload": payload,
+        "sig": sig,
+    })
+    .to_string()
+    .into_bytes()
+}
 
 // ============================================================================
 // 1. Exact ABI & Binary Wire Interoperability with `hyperion/src/hyperbus.dm`
@@ -298,6 +323,8 @@ fn test_live_memfd_dual_mapped_3_plane_fabric_and_epoch_recovery() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_live_infiniservice_end_to_end_over_binary_fallback_stream() {
+    std::env::set_var("INFINISERVICE_SHARED_SECRET", TEST_HMAC_SECRET);
+
     // Attempt real kernel AF_VSOCK loopback (VMADDR_CID_LOCAL = 1) first;
     // if `vsock_loopback` kernel module is not loaded on this host, use UnixStream pair
     // exercising the exact same `BinaryStream` 32-byte wire protocol.
@@ -355,20 +382,39 @@ async fn test_live_infiniservice_end_to_end_over_binary_fallback_stream() {
     assert_eq!(hello_frame.header.opcode, CTRL_OP_HELLO);
     assert_eq!(hello_frame.header.session_epoch, 5);
 
-    // 2. Host sends SYS_EXEC (`echo hello-hyperbus`) -> Guest executes & streams ExecChunk + ExecExit
+    // 2a. Unsigned SYS_EXEC frame MUST be rejected fail-closed by HMAC verification
     let exec_req = ExecRequest {
         exec_id: 77,
         command: "echo".to_string(),
-        args: vec!["hello-hyperbus".to_string()],
+        args: vec!["hello-hyperbus; echo NO_SHELL".to_string()],
         cwd: String::new(),
         timeout_ms: 5000,
     };
+    let unsigned_exec_json = serde_json::to_string(&exec_req).unwrap();
+    let unsigned_frame = HBusRpcFrame::new(
+        HBUS_CHAN_SYS_EXEC,
+        EXEC_OP_RUN,
+        41,
+        5,
+        unsigned_exec_json.as_bytes().to_vec(),
+        HBUS_FLAG_NONE,
+    );
+    host_stream.write_frame(&unsigned_frame).unwrap();
+    assert!(svc.poll_and_dispatch_once().await.is_err());
+    let err_frame = host_stream
+        .read_frame_validated(5, full_caps, &mut host_credits, 1)
+        .unwrap()
+        .unwrap();
+    assert_ne!(err_frame.header.flags & HBUS_FLAG_ERROR, 0);
+
+    // 2b. Signed SYS_EXEC (`echo "hello-hyperbus; echo NO_SHELL"`) executes directly without shell
+    let signed_exec = sign_test_envelope("e2e-exec-nonce-1", &unsigned_exec_json);
     let exec_frame = HBusRpcFrame::new(
         HBUS_CHAN_SYS_EXEC,
         EXEC_OP_RUN,
         42,
         5,
-        serde_json::to_vec(&exec_req).unwrap(),
+        signed_exec.clone(),
         HBUS_FLAG_NONE,
     );
     host_stream.write_frame(&exec_frame).unwrap();
@@ -383,7 +429,10 @@ async fn test_live_infiniservice_end_to_end_over_binary_fallback_stream() {
     let chunk = ExecChunk::decode_binary(&chunk_frame.payload).unwrap();
     assert_eq!(chunk.exec_id, 77);
     assert_eq!(chunk.stream_id, 1);
-    assert!(String::from_utf8_lossy(&chunk.data).contains("hello-hyperbus"));
+    assert_eq!(
+        String::from_utf8_lossy(&chunk.data).trim(),
+        "hello-hyperbus; echo NO_SHELL"
+    );
 
     let exit_frame = host_stream
         .read_frame_validated(5, full_caps, &mut host_credits, 1)
@@ -394,13 +443,51 @@ async fn test_live_infiniservice_end_to_end_over_binary_fallback_stream() {
     assert_eq!(exit.exec_id, 77);
     assert_eq!(exit.exit_code, 0);
 
-    // 3. Host sends sub-second Quiesce FREEZE (500ms) -> Guest acks Frozen -> Host sends THAW -> Running
+    // 2c. Replaying the exact same signed envelope (same nonce) MUST be rejected fail-closed
+    let replay_frame = HBusRpcFrame::new(
+        HBUS_CHAN_SYS_EXEC,
+        EXEC_OP_RUN,
+        43,
+        5,
+        signed_exec,
+        HBUS_FLAG_NONE,
+    );
+    host_stream.write_frame(&replay_frame).unwrap();
+    assert!(svc.poll_and_dispatch_once().await.is_err());
+    let replay_err = host_stream
+        .read_frame_validated(5, full_caps, &mut host_credits, 1)
+        .unwrap()
+        .unwrap();
+    assert_ne!(replay_err.header.flags & HBUS_FLAG_ERROR, 0);
+
+    // 3. CTRL_OP_CAP_UPDATE MUST clamp granted_caps to local config.hbus_granted_caps
+    //    (cannot escalate to HBUS_CAP_MOUNT_RW or HBUS_CAP_COMPUTER_USE)
+    let escalate_frame = HBusRpcFrame::new(
+        HBUS_CHAN_CONTROL,
+        CTRL_OP_CAP_UPDATE,
+        50,
+        5,
+        serde_json::json!({ "granted_caps": u64::MAX }).to_string().into_bytes(),
+        HBUS_FLAG_NONE,
+    );
+    host_stream.write_frame(&escalate_frame).unwrap();
+    assert!(svc.poll_and_dispatch_once().await.unwrap());
+    let _cap_ack = host_stream
+        .read_frame_validated(5, full_caps, &mut host_credits, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(svc.communicator_mut().granted_caps(), full_caps);
+    assert_eq!(svc.communicator_mut().granted_caps() & HBUS_CAP_MOUNT_RW, 0);
+    assert_eq!(svc.communicator_mut().granted_caps() & HBUS_CAP_COMPUTER_USE, 0);
+
+    // 4. Host sends sub-second Quiesce FREEZE with explicit payload `freeze_id` (5001) on req_id=88
+    //    and THAW with DIFFERENT transport req_id=89 carrying the same `freeze_id` (5001)
     let freeze_frame = HBusRpcFrame::new(
         HBUS_CHAN_INTROSPECTION,
         INTRO_OP_QUIESCE_FREEZE,
         88,
         5,
-        br#"{"timeout_ms":500,"mount_paths":[]}"#.to_vec(),
+        br#"{"freeze_id":5001,"timeout_ms":500,"mount_paths":[]}"#.to_vec(),
         HBUS_FLAG_NONE,
     );
     host_stream.write_frame(&freeze_frame).unwrap();
@@ -412,21 +499,127 @@ async fn test_live_infiniservice_end_to_end_over_binary_fallback_stream() {
     assert_eq!(freeze_ack.header.req_id, 88);
     assert_eq!(svc.communicator_mut().quiesce.state_code(), 2); // Frozen
 
+    // Mismatched freeze_id thaw must fail and leave state Frozen
+    let bad_thaw = HBusRpcFrame::new(
+        HBUS_CHAN_INTROSPECTION,
+        INTRO_OP_QUIESCE_THAW,
+        89,
+        5,
+        br#"{"freeze_id":9999}"#.to_vec(),
+        HBUS_FLAG_NONE,
+    );
+    host_stream.write_frame(&bad_thaw).unwrap();
+    assert!(svc.poll_and_dispatch_once().await.is_err());
+    assert_eq!(svc.communicator_mut().quiesce.state_code(), 2);
+
+    // Matching freeze_id on a different req_id=90 succeeds and returns to Running
     let thaw_frame = HBusRpcFrame::new(
         HBUS_CHAN_INTROSPECTION,
         INTRO_OP_QUIESCE_THAW,
-        88,
+        90,
         5,
-        vec![],
+        br#"{"freeze_id":5001}"#.to_vec(),
         HBUS_FLAG_NONE,
     );
     host_stream.write_frame(&thaw_frame).unwrap();
     assert!(svc.poll_and_dispatch_once().await.unwrap());
-    let _thaw_ack = host_stream
+    let thaw_ack = host_stream
         .read_frame_validated(5, full_caps, &mut host_credits, 1)
         .unwrap()
         .unwrap();
+    assert_eq!(thaw_ack.header.req_id, 90);
     assert_eq!(svc.communicator_mut().quiesce.state_code(), 0); // Running
+}
+
+#[cfg(unix)]
+#[test]
+fn test_stream_credit_replenishment_exceeds_256_frames_and_supports_4mib_payload() {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    a.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    b.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    let mut host_stream = BinaryStream::Unix(a);
+    let mut guest_transport = HyperBusTransport::from_binary_stream(
+        BinaryStream::Unix(b),
+        1,
+        HBUS_CAP_CONTROL | HBUS_CAP_SYS_EXEC,
+        16, // Small initial credit window to prove continuous replenishment past 256+ frames
+        "test-stream-credits",
+    );
+
+    // Send and consume 300 frames (> 256 default initial_credits and >> 16 configured credits)
+    for i in 1..=300u64 {
+        let f = HBusRpcFrame::new(
+            HBUS_CHAN_CONTROL,
+            CTRL_OP_HEARTBEAT,
+            i,
+            1,
+            b"{}".to_vec(),
+            HBUS_FLAG_NONE,
+        );
+        host_stream.write_frame(&f).unwrap();
+        let got = guest_transport
+            .recv_frame(1)
+            .expect("credits must replenish so stream never disconnects")
+            .expect("frame must arrive");
+        assert_eq!(got.header.req_id, i);
+    }
+    assert_eq!(guest_transport.available_credits(), 16);
+
+    // Verify BinaryStream accepts payloads > 64 KiB up to HBUS_VSOCK_MAX_PAYLOAD_BYTES (4 MiB)
+    let large_payload = vec![b'Z'; 128 * 1024];
+    let big_frame = HBusRpcFrame::new(
+        HBUS_CHAN_SYS_EXEC,
+        EXEC_OP_SAFE_CMD,
+        999,
+        1,
+        large_payload.clone(),
+        HBUS_FLAG_NONE,
+    );
+    let writer = std::thread::spawn(move || {
+        host_stream.write_frame(&big_frame).unwrap();
+        host_stream
+    });
+    let recvd = guest_transport
+        .recv_frame(1)
+        .expect("128 KiB frame must succeed under 4 MiB HBUS_VSOCK_MAX_PAYLOAD_BYTES")
+        .unwrap();
+    assert_eq!(recvd.payload.len(), large_payload.len());
+    let _host_stream = writer.join().unwrap();
+}
+
+#[test]
+fn test_quiesce_handshake_tracks_mounts_and_thaws_on_thaw_timeout_and_drop() {
+    // 1. Thaw clears recorded frozen mounts and correlates by freeze_id
+    let mut q = QuiesceHandshake::new();
+    q.request_freeze(7001, 500, 1_000_000, HBUS_CAP_QUIESCE).unwrap();
+    q.record_frozen_mount("/nonexistent/test/mount-a".to_string());
+    q.record_frozen_mount("/nonexistent/test/mount-b".to_string());
+    assert_eq!(q.frozen_mount_paths().len(), 2);
+    q.ack_frozen(7001, 1_100_000).unwrap();
+    assert_eq!(q.state_code(), 2); // Frozen
+    assert!(q.request_thaw(7002).is_err()); // wrong freeze_id
+    q.request_thaw(7001).unwrap();
+    q.ack_thawed(7001).unwrap();
+    assert_eq!(q.state_code(), 0); // Running
+    assert!(q.frozen_mount_paths().is_empty());
+
+    // 2. Timeout while Frozen automatically thaws/clears recorded mounts and marks Failed
+    let mut q2 = QuiesceHandshake::new();
+    q2.request_freeze(7002, 100, 1_000_000, HBUS_CAP_QUIESCE).unwrap();
+    q2.record_frozen_mount("/nonexistent/test/mount-timeout".to_string());
+    q2.ack_frozen(7002, 1_050_000).unwrap();
+    assert_eq!(q2.state_code(), 2); // Frozen
+    assert!(q2.check_timeout(1_000_000 + 200_000_000)); // 200ms > 100ms
+    assert_eq!(q2.state_code(), 4); // Failed
+    assert!(q2.frozen_mount_paths().is_empty());
+
+    // 3. Drop with frozen mounts runs without panic and attempts thaw cleanup
+    {
+        let mut q3 = QuiesceHandshake::new();
+        q3.request_freeze(7003, 500, 1_000_000, HBUS_CAP_QUIESCE).unwrap();
+        q3.record_frozen_mount("/nonexistent/test/mount-drop".to_string());
+        q3.ack_frozen(7003, 1_050_000).unwrap();
+    }
 }
 
 // ============================================================================

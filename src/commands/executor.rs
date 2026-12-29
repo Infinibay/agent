@@ -1,6 +1,6 @@
 //! Main command executor that routes between safe and unsafe execution
 
-use super::{IncomingMessage, CommandResponse, error_response, log_command_execution};
+use super::{command_program, error_response, log_command_execution, CommandResponse, IncomingMessage};
 use crate::commands::safe_executor::SafeCommandExecutor;
 use crate::commands::unsafe_executor::UnsafeCommandExecutor;
 use anyhow::{Result, anyhow};
@@ -51,7 +51,11 @@ impl CommandExecutor {
             },
             IncomingMessage::UnsafeCommand(cmd) => {
                 warn!("⚠️ Routing to UNSAFE command executor: {}", cmd.id);
-                warn!("⚠️ Executing raw command: {}", cmd.raw_command);
+                warn!(
+                    "⚠️ Executing raw command: program={}, len={} bytes",
+                    command_program(&cmd.raw_command),
+                    cmd.raw_command.len()
+                );
                 
                 // Execute raw command without restrictions
                 match self.unsafe_executor.execute(cmd.clone()).await {
@@ -91,7 +95,11 @@ impl CommandExecutor {
     pub async fn execute_unsafe(&self, cmd: super::UnsafeCommandRequest) -> Result<CommandResponse> {
         let start_time = Instant::now();
         warn!("⚠️ Routing to UNSAFE command executor: {}", cmd.id);
-        warn!("⚠️ Executing raw command: {}", cmd.raw_command);
+        warn!(
+            "⚠️ Executing raw command: program={}, len={} bytes",
+            command_program(&cmd.raw_command),
+            cmd.raw_command.len()
+        );
 
         match self.unsafe_executor.execute(cmd.clone()).await {
             Ok(mut response) => {

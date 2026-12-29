@@ -207,13 +207,7 @@ async fn main() -> Result<()> {
 
     let mut service = InfiniService::new(config, debug_mode);
     let shutdown_handle = service.shutdown_handle();
-
-    tokio::spawn(async move {
-        if let Ok(()) = tokio::signal::ctrl_c().await {
-            warn!("Received Ctrl+C, requesting clean InfiniService shutdown");
-            shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
+    spawn_shutdown_signal_handler(shutdown_handle);
 
     if let Err(e) = service.initialize().await {
         error!("InfiniService initialization failed: {}", e);
@@ -221,6 +215,78 @@ async fn main() -> Result<()> {
     }
 
     service.run().await
+}
+
+fn spawn_shutdown_signal_handler(shutdown_handle: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    tokio::spawn(async move {
+        wait_for_shutdown_signal(shutdown_handle).await;
+    });
+}
+
+async fn wait_for_shutdown_signal(shutdown_handle: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if res.is_ok() {
+                            warn!("Received SIGINT/Ctrl+C, requesting clean InfiniService shutdown");
+                            shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    _ = sigterm.recv() => {
+                        warn!("Received SIGTERM, requesting clean InfiniService shutdown");
+                        shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to install SIGTERM handler ({}), falling back to Ctrl+C only", e);
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    warn!("Received Ctrl+C, requesting clean InfiniService shutdown");
+                    shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            warn!("Received Ctrl+C, requesting clean InfiniService shutdown");
+            shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn linux_sigterm_triggers_clean_shutdown_flag() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = Arc::clone(&flag);
+        let handle = tokio::spawn(async move {
+            wait_for_shutdown_signal(flag_clone).await;
+        });
+
+        // Give tokio time to register the SIGTERM handler before signaling self.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTERM);
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("SIGTERM handler should complete promptly")
+            .unwrap();
+        assert!(flag.load(Ordering::SeqCst), "SIGTERM must set shutdown flag");
+    }
 }
 
 #[cfg(target_os = "windows")]

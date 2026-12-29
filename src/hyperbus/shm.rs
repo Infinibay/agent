@@ -578,6 +578,7 @@ pub struct LiveHBusRegion {
     base: *mut u8,
     layout: HBusMemfdLayout,
     granted_caps: u64,
+    max_caps: u64,
     credits: u64,
     pub rejected_frames: u64,
 }
@@ -634,6 +635,7 @@ impl LiveHBusRegion {
             base: base as *mut u8,
             layout,
             granted_caps,
+            max_caps: granted_caps,
             credits: initial_credits,
             rejected_frames: 0,
         };
@@ -677,6 +679,7 @@ impl LiveHBusRegion {
             base: base as *mut u8,
             layout,
             granted_caps,
+            max_caps: granted_caps,
             credits: initial_credits,
             rejected_frames: 0,
         })
@@ -733,7 +736,7 @@ impl LiveHBusRegion {
     }
 
     pub fn set_granted_caps(&mut self, caps: u64) {
-        self.granted_caps = caps;
+        self.granted_caps = caps & self.max_caps;
     }
 
     pub fn available_credits(&self) -> u64 {
@@ -830,7 +833,7 @@ impl LiveHBusRegion {
             self.layout.session_epoch = host_epoch;
             let new_caps = self.atomic_u64(HBUS_LIVE_GRANTED_CAPS_OFF).load(Ordering::Acquire);
             if new_caps != 0 {
-                self.granted_caps = new_caps;
+                self.granted_caps = new_caps & self.max_caps;
             }
             let new_credits = self.atomic_u64(HBUS_LIVE_HOST_CREDITS_OFF).load(Ordering::Acquire);
             self.credits = new_credits.max(64);

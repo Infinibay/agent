@@ -417,59 +417,22 @@ impl HyperBusCommunicator {
         t.recv_frame(1)
     }
 
+    /// Replenish flow-control credits after an inbound frame has been consumed/dispatched.
+    pub fn replenish_credits(&mut self, delta: u64) {
+        if let Some(ref mut t) = self.transport {
+            t.replenish_credits(delta);
+        }
+    }
+
     pub fn send_command_response(&mut self, req_id: u64, resp: &CommandResponse) -> Result<u64> {
         let epoch = self.session_epoch();
         // SHM Plane 2 slots are capped at HBUS_MAX_PAYLOAD_BYTES (64 KiB);
-        // AF_VSOCK streams accept up to 4 MiB (matching hyperbus-bridge & MessageRouter).
+        // AF_VSOCK streams accept up to HBUS_VSOCK_MAX_PAYLOAD_BYTES (4 MiB, matching hyperbus_bridge & MessageRouter).
         let max_payload: usize = match self.transport_mode() {
             Some(TransportMode::PcieShm) => HBUS_MAX_PAYLOAD_BYTES as usize,
-            _ => 4 * 1024 * 1024,
+            _ => HBUS_VSOCK_MAX_PAYLOAD_BYTES as usize,
         };
-        let mut payload = serde_json::to_vec(resp)?;
-        if payload.len() > max_payload {
-            let mut bounded = resp.clone();
-            // Reserve headroom for JSON metadata + truncation notice
-            let budget = max_payload.saturating_sub(2048);
-            let stderr_budget = (budget / 5).min(bounded.stderr.len());
-            let stdout_budget = budget.saturating_sub(stderr_budget);
-            if bounded.stdout.len() > stdout_budget {
-                let omitted = bounded.stdout.len() - stdout_budget;
-                let mut cut = stdout_budget;
-                while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                bounded.stdout.truncate(cut);
-                bounded.stdout.push_str(&format!(
-                    "\n... [output truncated: {} bytes omitted to fit transport limit]",
-                    omitted
-                ));
-            }
-            if bounded.stderr.len() > stderr_budget {
-                let omitted = bounded.stderr.len() - stderr_budget;
-                let mut cut = stderr_budget;
-                while cut > 0 && !bounded.stderr.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                bounded.stderr.truncate(cut);
-                bounded.stderr.push_str(&format!(
-                    "\n... [stderr truncated: {} bytes omitted]",
-                    omitted
-                ));
-            }
-            payload = serde_json::to_vec(&bounded)?;
-            // If JSON escaping still pushed it over max_payload, halve stdout until it fits
-            while payload.len() > max_payload && bounded.stdout.len() > 256 {
-                let mut cut = bounded.stdout.len() / 2;
-                while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                bounded.stdout.truncate(cut);
-                bounded
-                    .stdout
-                    .push_str("\n... [output truncated to fit transport limit]");
-                payload = serde_json::to_vec(&bounded)?;
-            }
-        }
+        let payload = serialize_bounded_command_response(resp, max_payload)?;
         let flags = if resp.success {
             HBUS_FLAG_RESPONSE
         } else {
@@ -517,5 +480,116 @@ impl HyperBusCommunicator {
             HBUS_FLAG_RESPONSE | HBUS_FLAG_ERROR,
         );
         self.send_frame(&frame)
+    }
+}
+
+/// Serialize a `CommandResponse` to JSON bounded by `max_payload`, truncating both
+/// `stdout` and `stderr` (including when JSON escaping expands control/quote bytes).
+pub(crate) fn serialize_bounded_command_response(
+    resp: &CommandResponse,
+    max_payload: usize,
+) -> Result<Vec<u8>> {
+    const STDOUT_NOTICE: &str = "\n... [output truncated to fit transport limit]";
+    const STDERR_NOTICE: &str = "\n... [stderr truncated to fit transport limit]";
+
+    let mut payload = serde_json::to_vec(resp)?;
+    if payload.len() <= max_payload {
+        return Ok(payload);
+    }
+
+    let mut bounded = resp.clone();
+    // Reserve headroom for JSON metadata + truncation notices
+    let budget = max_payload.saturating_sub(2048);
+    let stderr_budget = (budget / 5).min(bounded.stderr.len());
+    let stdout_budget = budget.saturating_sub(stderr_budget);
+    if bounded.stdout.len() > stdout_budget {
+        let omitted = bounded.stdout.len() - stdout_budget;
+        let mut cut = stdout_budget;
+        while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        bounded.stdout.truncate(cut);
+        bounded.stdout.push_str(&format!(
+            "\n... [output truncated: {} bytes omitted to fit transport limit]",
+            omitted
+        ));
+    }
+    if bounded.stderr.len() > stderr_budget {
+        let omitted = bounded.stderr.len() - stderr_budget;
+        let mut cut = stderr_budget;
+        while cut > 0 && !bounded.stderr.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        bounded.stderr.truncate(cut);
+        bounded.stderr.push_str(&format!(
+            "\n... [stderr truncated: {} bytes omitted]",
+            omitted
+        ));
+    }
+    payload = serde_json::to_vec(&bounded)?;
+
+    // If JSON escaping (e.g. control bytes / quotes / backslashes) still pushed it over
+    // `max_payload`, iteratively halve whichever of `stdout` / `stderr` is larger until it fits.
+    while payload.len() > max_payload
+        && (bounded.stdout.len() > 256 || bounded.stderr.len() > 256)
+    {
+        if bounded.stdout.len() >= bounded.stderr.len() && bounded.stdout.len() > 256 {
+            let mut cut = bounded.stdout.len() / 2;
+            while cut > 0 && !bounded.stdout.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            bounded.stdout.truncate(cut);
+            bounded.stdout.push_str(STDOUT_NOTICE);
+        } else if bounded.stderr.len() > 256 {
+            let mut cut = bounded.stderr.len() / 2;
+            while cut > 0 && !bounded.stderr.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            bounded.stderr.truncate(cut);
+            bounded.stderr.push_str(STDERR_NOTICE);
+        } else {
+            break;
+        }
+        payload = serde_json::to_vec(&bounded)?;
+    }
+
+    if payload.len() > max_payload && bounded.data.is_some() {
+        bounded.data = None;
+        payload = serde_json::to_vec(&bounded)?;
+    }
+
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn truncates_both_stdout_and_escaped_stderr_to_fit_max_payload() {
+        // Control chars expand 6x (`\u001b`) in JSON, exercising the post-escape truncation loop
+        // even when stdout is empty.
+        let escaped_stderr = "\x1b".repeat(20_000);
+        let resp = crate::commands::create_response(
+            "cmd-stderr-big".to_string(),
+            false,
+            String::new(),
+            escaped_stderr,
+            Some(1),
+            "unsafe",
+            Duration::from_millis(5),
+            None,
+        );
+        let max_payload = 8192;
+        let wire = serialize_bounded_command_response(&resp, max_payload).unwrap();
+        assert!(
+            wire.len() <= max_payload,
+            "wire len {} exceeded max_payload {}",
+            wire.len(),
+            max_payload
+        );
+        let parsed: CommandResponse = serde_json::from_slice(&wire).unwrap();
+        assert!(parsed.stderr.contains("stderr truncated"));
     }
 }

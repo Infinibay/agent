@@ -50,6 +50,9 @@ const FRESHNESS_WINDOW_MS: u64 = 300_000; // 5 minutes
 /// grow it; this is a backstop against a compromised-secret flood.
 const MAX_REPLAY_ENTRIES: usize = 100_000;
 
+/// Maximum permitted nonce length in bytes.
+const MAX_NONCE_LEN: usize = 128;
+
 /// Signed envelope wrapping an inner host→agent message.
 ///
 /// Wire form (single NDJSON line):
@@ -86,6 +89,9 @@ pub enum AuthError {
     Stale,
     /// Nonce has already been used inside the freshness window.
     Replay,
+    /// Replay cache is full of unexpired nonces — refusing new messages fail-closed
+    /// rather than evicting unexpired entries and reopening a replay window.
+    ReplayCacheFull,
 }
 
 impl std::fmt::Display for AuthError {
@@ -101,6 +107,10 @@ impl std::fmt::Display for AuthError {
             AuthError::BadSignature => write!(f, "HMAC signature verification failed"),
             AuthError::Stale => write!(f, "message timestamp outside the freshness window"),
             AuthError::Replay => write!(f, "message nonce already seen (replay)"),
+            AuthError::ReplayCacheFull => write!(
+                f,
+                "replay cache full within freshness window — rejecting inbound message (fail-closed)"
+            ),
         }
     }
 }
@@ -143,6 +153,17 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Validate that `nonce` contains only strict printable non-whitespace identifier
+/// characters (ASCII alphanumeric, `-`, `_`, length 1..=128). This eliminates any
+/// `\n` delimiter ambiguity in `signing_input` (`"{v}\n{ts}\n{nonce}\n{payload}"`).
+fn is_valid_nonce(nonce: &str) -> bool {
+    !nonce.is_empty()
+        && nonce.len() <= MAX_NONCE_LEN
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Canonical bytes that both sides feed into HMAC. The `payload` is signed
 /// **verbatim** (exact bytes), so there is no JSON-canonicalization ambiguity
 /// between the Rust agent and the TypeScript host.
@@ -150,14 +171,17 @@ fn signing_input(v: u32, ts: u64, nonce: &str, payload: &str) -> Vec<u8> {
     format!("{}\n{}\n{}\n{}", v, ts, nonce, payload).into_bytes()
 }
 
-/// Record a freshly-verified nonce, pruning anything outside the window. Call
-/// only after the signature has been verified. Returns `Err(Replay)` if the
-/// nonce was already present.
-fn remember_nonce(nonce: &str, ts: u64, now: u64) -> Result<(), AuthError> {
-    let mut cache = replay_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
+/// Record a freshly-verified nonce into a replay cache map, pruning anything
+/// outside the freshness window. Fails closed with `AuthError::ReplayCacheFull`
+/// if the cache is still at capacity after pruning expired entries (never evicts
+/// unexpired nonces).
+fn remember_nonce_in_cache(
+    cache: &mut HashMap<String, u64>,
+    max_entries: usize,
+    nonce: &str,
+    ts: u64,
+    now: u64,
+) -> Result<(), AuthError> {
     // Drop entries whose signing time has aged out of the window.
     let cutoff = now.saturating_sub(FRESHNESS_WINDOW_MS);
     cache.retain(|_, &mut t| t >= cutoff);
@@ -166,15 +190,24 @@ fn remember_nonce(nonce: &str, ts: u64, now: u64) -> Result<(), AuthError> {
         return Err(AuthError::Replay);
     }
 
-    // Backstop against runaway growth (would only happen with a leaked secret).
-    if cache.len() >= MAX_REPLAY_ENTRIES {
-        // Keep only the freshest half by re-pruning to a tighter cutoff.
-        let tight = now.saturating_sub(FRESHNESS_WINDOW_MS / 2);
-        cache.retain(|_, &mut t| t >= tight);
+    // Backstop against runaway growth: fail closed instead of evicting unexpired nonces.
+    if cache.len() >= max_entries {
+        return Err(AuthError::ReplayCacheFull);
     }
 
     cache.insert(nonce.to_string(), ts);
     Ok(())
+}
+
+/// Record a freshly-verified nonce, pruning anything outside the window. Call
+/// only after the signature has been verified. Returns `Err(Replay)` if the
+/// nonce was already present, or `Err(ReplayCacheFull)` if the cache is full
+/// of unexpired entries.
+fn remember_nonce(nonce: &str, ts: u64, now: u64) -> Result<(), AuthError> {
+    let mut cache = replay_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    remember_nonce_in_cache(&mut cache, MAX_REPLAY_ENTRIES, nonce, ts, now)
 }
 
 /// Verify a raw inbound NDJSON line and, on success, return the verbatim inner
@@ -197,6 +230,9 @@ fn verify_with_secret(raw: &str, secret: &[u8]) -> Result<String, AuthError> {
     }
     if env.v != ENVELOPE_VERSION {
         return Err(AuthError::UnsupportedVersion(env.v));
+    }
+    if !is_valid_nonce(&env.nonce) {
+        return Err(AuthError::Malformed);
     }
 
     let provided_sig = hex::decode(env.sig.as_bytes()).map_err(|_| AuthError::BadSignatureEncoding)?;
@@ -378,5 +414,60 @@ mod tests {
         let mut mac = HmacSha256::new_from_slice(key).unwrap();
         mac.update(&signing_input(v, ts, nonce, payload));
         assert_eq!(hex::encode(mac.finalize().into_bytes()), expected);
+    }
+
+    #[test]
+    fn e2e_newline_or_whitespace_nonce_is_rejected() {
+        let ts = now_ms();
+        let payload = r#"{"type":"Metrics"}"#;
+        for bad_nonce in [
+            "",
+            "abc\ndef",
+            "abc\rdef",
+            "abc def",
+            "abc\tdef",
+            "../etc",
+            "nonce/slash",
+        ] {
+            let sig = sign(KEY, ENVELOPE_VERSION, ts, bad_nonce, payload);
+            let line = serde_json::json!({
+                "type": "signed",
+                "v": ENVELOPE_VERSION,
+                "ts": ts,
+                "nonce": bad_nonce,
+                "payload": payload,
+                "sig": sig,
+            })
+            .to_string();
+            assert_eq!(
+                verify_with_secret(&line, KEY),
+                Err(AuthError::Malformed),
+                "expected nonce {:?} to be rejected",
+                bad_nonce
+            );
+        }
+    }
+
+    #[test]
+    fn replay_cache_fails_closed_when_full_within_freshness_window() {
+        let mut cache = HashMap::new();
+        let now = 1_700_000_000_000u64;
+        assert!(remember_nonce_in_cache(&mut cache, 2, "n-1", now - 1000, now).is_ok());
+        assert!(remember_nonce_in_cache(&mut cache, 2, "n-2", now - 500, now).is_ok());
+
+        // Cache is now full of unexpired entries: must fail closed and NOT evict n-1 or n-2.
+        assert_eq!(
+            remember_nonce_in_cache(&mut cache, 2, "n-3", now, now),
+            Err(AuthError::ReplayCacheFull)
+        );
+        // Earlier unexpired nonces are still protected against replay.
+        assert_eq!(
+            remember_nonce_in_cache(&mut cache, 2, "n-1", now, now),
+            Err(AuthError::Replay)
+        );
+
+        // Once time advances past the freshness window, expired entries are pruned and new nonces succeed.
+        let later = now + FRESHNESS_WINDOW_MS + 1;
+        assert!(remember_nonce_in_cache(&mut cache, 2, "n-3", later, later).is_ok());
     }
 }

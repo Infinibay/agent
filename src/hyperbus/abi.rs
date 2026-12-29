@@ -38,9 +38,11 @@ pub const HBUS_BAR0_MSIX_PBA_OFF: u64 = 0x3000;
 
 /// SPSC ring geometry bounds
 pub const HBUS_MAX_RING_SLOTS: u64 = 4096;
-/// 32 B header + 64 KiB payload
+/// 32 B header + 64 KiB payload (Plane 2 PCIe SHM SPSC ring slot cap)
 pub const HBUS_MAX_SLOT_BYTES: u64 = 65568;
 pub const HBUS_MAX_PAYLOAD_BYTES: u32 = 65536;
+/// Mode 2 AF_VSOCK binary stream payload cap (4 MiB, aligned with hyperbus_bridge & backend MessageRouter)
+pub const HBUS_VSOCK_MAX_PAYLOAD_BYTES: u32 = 4 * 1024 * 1024;
 
 /// Automatic fallback `AF_VSOCK` port (same binary framing as Plane 2)
 pub const HBUS_DEFAULT_VSOCK_PORT: u32 = 4859;

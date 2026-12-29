@@ -36,6 +36,11 @@ pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+// Compile and run pure Windows domain_join command-builder tests on non-Windows hosts too
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/domain_join.rs"]
+mod windows_domain_join_cross_test;
+
 // Auto-check modules
 pub mod autochecks;
 pub mod windows_updates;

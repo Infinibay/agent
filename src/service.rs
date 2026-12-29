@@ -58,13 +58,22 @@ pub enum ConnectionState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuiesceFreezePayload {
+    #[serde(default)]
+    freeze_id: Option<u64>,
     timeout_ms: u64,
     #[serde(default)]
     mount_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuiesceThawPayload {
+    #[serde(default)]
+    freeze_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct QuiesceAckPayload {
+    freeze_id: u64,
     state_code: u32,
     freeze_duration_us: u64,
 }
@@ -157,6 +166,11 @@ impl InfiniService {
     /// Initialize HyperBus transport (Mode 1 PCIe 0x4859:0x0300 SHM -> automatic Mode 2 AF_VSOCK 4859 fallback).
     pub async fn initialize(&mut self) -> Result<()> {
         info!("Initializing InfiniService (HyperBus HBus v1.0)...");
+        if !crate::auth::is_authentication_configured() {
+            warn!(
+                "INFINISERVICE_SHARED_SECRET is not configured — inbound SYS_EXEC commands will be rejected (fail-closed)"
+            );
+        }
 
         if self.comm.is_connected() {
             let mode = self.comm.transport_mode().unwrap();
@@ -382,7 +396,9 @@ impl InfiniService {
                     for _ in 0..32 {
                         match self.comm.recv_frame() {
                             Ok(Some(frame)) => {
-                                if let Err(e) = self.dispatch_frame_concurrent(frame, &out_tx, &telemetry_req_tx).await {
+                                let res = self.dispatch_frame_concurrent(frame, &out_tx, &telemetry_req_tx).await;
+                                self.comm.replenish_credits(1);
+                                if let Err(e) = res {
                                     if self.debug_mode {
                                         debug!("HyperBus RPC dispatch error: {}", e);
                                     }
@@ -461,12 +477,17 @@ impl InfiniService {
         }
 
         if chan == HBUS_CHAN_SYS_EXEC {
+            // Fail-closed HMAC + freshness + replay authentication for all SYS_EXEC frames.
+            let verified_payload = match self.verify_sys_exec_payload(req_id, op, &frame.payload) {
+                Ok(inner) => inner,
+                Err(e) => return Err(e),
+            };
+
             let executor = Arc::clone(&self.command_executor);
             let tx = out_tx.clone();
             let epoch = self.comm.session_epoch();
-            let payload = frame.payload;
             match op {
-                EXEC_OP_SAFE_CMD => match serde_json::from_slice::<IncomingMessage>(&payload) {
+                EXEC_OP_SAFE_CMD => match serde_json::from_str::<IncomingMessage>(&verified_payload) {
                     Ok(IncomingMessage::UnsafeCommand(cmd)) => {
                         tokio::spawn(async move {
                             match executor.execute_unsafe(cmd).await {
@@ -536,40 +557,18 @@ impl InfiniService {
                 },
                 EXEC_OP_RUN => {
                     tokio::spawn(async move {
-                        match serde_json::from_slice::<ExecRequest>(&payload) {
+                        match serde_json::from_str::<ExecRequest>(&verified_payload) {
                             Ok(req) => {
                                 let started = Instant::now();
-                                let raw_cmd = if req.args.is_empty() {
-                                    req.command.clone()
-                                } else {
-                                    format!("{} {}", req.command, req.args.join(" "))
-                                };
-                                let unsafe_req = UnsafeCommandRequest {
-                                    id: format!("exec-{}", req.exec_id),
-                                    raw_command: raw_cmd,
-                                    shell: if cfg!(windows) {
-                                        Some("powershell".to_string())
-                                    } else {
-                                        Some("sh".to_string())
-                                    },
-                                    timeout: Some((req.timeout_ms / 1000).max(1)),
-                                    working_dir: if req.cwd.is_empty() {
-                                        None
-                                    } else {
-                                        Some(req.cwd.clone())
-                                    },
-                                    env_vars: None,
-                                    run_as: None,
-                                };
-                                match executor.execute_unsafe(unsafe_req).await {
-                                    Ok(cmd_resp) => {
+                                match execute_direct_exec(&req).await {
+                                    Ok((stdout, stderr, exit_code)) => {
                                         let mut frames = Vec::with_capacity(3);
-                                        if !cmd_resp.stdout.is_empty() {
+                                        if !stdout.is_empty() {
                                             let chunk = ExecChunk {
                                                 exec_id: req.exec_id,
                                                 stream_id: 1,
                                                 seq: 0,
-                                                data: cmd_resp.stdout.into_bytes(),
+                                                data: stdout,
                                                 eof: true,
                                             };
                                             frames.push(HBusRpcFrame::new(
@@ -581,12 +580,12 @@ impl InfiniService {
                                                 HBUS_FLAG_RESPONSE | HBUS_FLAG_STREAM_EOF,
                                             ));
                                         }
-                                        if !cmd_resp.stderr.is_empty() {
+                                        if !stderr.is_empty() {
                                             let chunk = ExecChunk {
                                                 exec_id: req.exec_id,
                                                 stream_id: 2,
                                                 seq: 1,
-                                                data: cmd_resp.stderr.into_bytes(),
+                                                data: stderr,
                                                 eof: true,
                                             };
                                             frames.push(HBusRpcFrame::new(
@@ -600,9 +599,7 @@ impl InfiniService {
                                         }
                                         let exit = ExecExit {
                                             exec_id: req.exec_id,
-                                            exit_code: cmd_resp
-                                                .exit_code
-                                                .unwrap_or(if cmd_resp.success { 0 } else { -1 }),
+                                            exit_code,
                                             elapsed_us: started.elapsed().as_micros() as u64,
                                         };
                                         frames.push(HBusRpcFrame::new(
@@ -642,7 +639,7 @@ impl InfiniService {
                 }
                 EXEC_OP_PENDING_SCRIPTS => {
                     tokio::spawn(async move {
-                        match serde_json::from_slice::<PendingScriptsResponse>(&payload) {
+                        match serde_json::from_str::<PendingScriptsResponse>(&verified_payload) {
                             Ok(pending) => {
                                 for script in &pending.scripts {
                                     let req = UnsafeCommandRequest {
@@ -712,13 +709,44 @@ impl InfiniService {
         self.dispatch_frame(frame).await
     }
 
+    /// Verify an inbound `HBUS_CHAN_SYS_EXEC` payload via fail-closed HMAC-SHA256 +
+    /// freshness + replay checks, emitting an error frame on rejection.
+    fn verify_sys_exec_payload(&mut self, req_id: u64, op: u16, payload: &[u8]) -> Result<String> {
+        let raw = match std::str::from_utf8(payload) {
+            Ok(s) => s,
+            Err(_) => {
+                let msg = "authentication failed: payload is not valid UTF-8".to_string();
+                warn!(
+                    "Rejecting SYS_EXEC frame (req_id={}, op={}): {}",
+                    req_id, op, msg
+                );
+                let _ = self.comm.send_error(req_id, HBUS_CHAN_SYS_EXEC, op, &msg);
+                return Err(anyhow!(msg));
+            }
+        };
+        match crate::auth::verify_and_extract(raw) {
+            Ok(inner) => Ok(inner),
+            Err(e) => {
+                let msg = format!("authentication failed: {}", e);
+                warn!(
+                    "Rejecting SYS_EXEC frame (req_id={}, op={}): {}",
+                    req_id, op, msg
+                );
+                let _ = self.comm.send_error(req_id, HBUS_CHAN_SYS_EXEC, op, &msg);
+                Err(anyhow!(msg))
+            }
+        }
+    }
+
     /// Poll a single inbound HyperBus binary RPC frame and dispatch it to the owning channel handler.
     pub async fn poll_and_dispatch_once(&mut self) -> Result<bool> {
         let frame = match self.comm.recv_frame()? {
             Some(f) => f,
             None => return Ok(false),
         };
-        self.dispatch_frame(frame).await?;
+        let res = self.dispatch_frame(frame).await;
+        self.comm.replenish_credits(1);
+        res?;
         Ok(true)
     }
 
@@ -796,8 +824,18 @@ impl InfiniService {
             }
             CTRL_OP_CAP_UPDATE => {
                 let upd: CapUpdatePayload = serde_json::from_slice(payload)?;
+                // Never allow the remote peer to grant itself capabilities exceeding
+                // the local guest-configured maximum capability mask.
+                let max_caps = self.config.hbus_granted_caps;
+                let clamped = upd.granted_caps & max_caps;
+                if clamped != upd.granted_caps {
+                    warn!(
+                        "Clamped CTRL_OP_CAP_UPDATE requested=0x{:x} to local max=0x{:x} -> effective=0x{:x}",
+                        upd.granted_caps, max_caps, clamped
+                    );
+                }
                 if let Some(ref mut t) = self.comm.transport_mut() {
-                    t.set_granted_caps(upd.granted_caps);
+                    t.set_granted_caps(clamped);
                 }
                 let epoch = self.comm.session_epoch();
                 let resp = HBusRpcFrame::new(
@@ -821,41 +859,21 @@ impl InfiniService {
     }
 
     async fn handle_sys_exec(&mut self, req_id: u64, op: u16, payload: &[u8]) -> Result<()> {
+        let verified_payload = self.verify_sys_exec_payload(req_id, op, payload)?;
         match op {
             EXEC_OP_RUN => {
-                let req: ExecRequest = serde_json::from_slice(payload)?;
+                let req: ExecRequest = serde_json::from_str(&verified_payload)?;
                 let started = Instant::now();
-                let raw_cmd = if req.args.is_empty() {
-                    req.command.clone()
-                } else {
-                    format!("{} {}", req.command, req.args.join(" "))
-                };
-                let unsafe_req = UnsafeCommandRequest {
-                    id: format!("exec-{}", req.exec_id),
-                    raw_command: raw_cmd,
-                    shell: if cfg!(windows) {
-                        Some("powershell".to_string())
-                    } else {
-                        Some("sh".to_string())
-                    },
-                    timeout: Some((req.timeout_ms / 1000).max(1)),
-                    working_dir: if req.cwd.is_empty() { None } else { Some(req.cwd.clone()) },
-                    env_vars: None,
-                    run_as: None,
-                };
-                let cmd_resp = self
-                    .command_executor
-                    .execute(IncomingMessage::UnsafeCommand(unsafe_req))
-                    .await?;
+                let (stdout, stderr, exit_code) = execute_direct_exec(&req).await?;
                 let epoch = self.comm.session_epoch();
 
                 // Emit stdout binary chunk
-                if !cmd_resp.stdout.is_empty() {
+                if !stdout.is_empty() {
                     let chunk = ExecChunk {
                         exec_id: req.exec_id,
                         stream_id: 1,
                         seq: 0,
-                        data: cmd_resp.stdout.into_bytes(),
+                        data: stdout,
                         eof: true,
                     };
                     let f = HBusRpcFrame::new(
@@ -870,12 +888,12 @@ impl InfiniService {
                 }
 
                 // Emit stderr binary chunk if non-empty
-                if !cmd_resp.stderr.is_empty() {
+                if !stderr.is_empty() {
                     let chunk = ExecChunk {
                         exec_id: req.exec_id,
                         stream_id: 2,
                         seq: 1,
-                        data: cmd_resp.stderr.into_bytes(),
+                        data: stderr,
                         eof: true,
                     };
                     let f = HBusRpcFrame::new(
@@ -892,7 +910,7 @@ impl InfiniService {
                 // Emit binary ExecExit
                 let exit = ExecExit {
                     exec_id: req.exec_id,
-                    exit_code: cmd_resp.exit_code.unwrap_or(if cmd_resp.success { 0 } else { -1 }),
+                    exit_code,
                     elapsed_us: started.elapsed().as_micros() as u64,
                 };
                 let exit_frame = HBusRpcFrame::new(
@@ -907,13 +925,13 @@ impl InfiniService {
                 Ok(())
             }
             EXEC_OP_SAFE_CMD => {
-                let msg: IncomingMessage = serde_json::from_slice(payload)?;
+                let msg: IncomingMessage = serde_json::from_str(&verified_payload)?;
                 let resp = self.command_executor.execute(msg).await?;
                 self.comm.send_command_response(req_id, &resp)?;
                 Ok(())
             }
             EXEC_OP_PENDING_SCRIPTS => {
-                let pending: PendingScriptsResponse = serde_json::from_slice(payload)?;
+                let pending: PendingScriptsResponse = serde_json::from_str(&verified_payload)?;
                 for script in &pending.scripts {
                     let req = UnsafeCommandRequest {
                         id: script.execution_id.clone(),
@@ -981,18 +999,29 @@ impl InfiniService {
             }
             INTRO_OP_QUIESCE_FREEZE => {
                 let q: QuiesceFreezePayload = serde_json::from_slice(payload)?;
+                let freeze_id = q.freeze_id.unwrap_or(req_id);
                 let caps = self.comm.granted_caps();
                 self.comm
                     .quiesce
-                    .request_freeze(req_id, q.timeout_ms, now_ns, caps)?;
+                    .request_freeze(freeze_id, q.timeout_ms, now_ns, caps)?;
                 #[cfg(target_os = "linux")]
                 {
                     for mp in &q.mount_paths {
-                        let _ = QuiesceHandshake::execute_os_freeze(mp);
+                        match QuiesceHandshake::execute_os_freeze(mp) {
+                            Ok(()) => self.comm.quiesce.record_frozen_mount(mp.clone()),
+                            Err(e) => {
+                                warn!("Quiesce FIFREEZE({}) failed ({}); thawing already-frozen mounts", mp, e);
+                                let _ = self.comm.quiesce.abort_freeze();
+                                let msg = format!("quiesce freeze failed on {}: {}", mp, e);
+                                let _ = self.comm.send_error(req_id, HBUS_CHAN_INTROSPECTION, op, &msg);
+                                return Err(anyhow!(msg));
+                            }
+                        }
                     }
                 }
-                let dur_us = self.comm.quiesce.ack_frozen(req_id, wall_time_ns())?;
+                let dur_us = self.comm.quiesce.ack_frozen(freeze_id, wall_time_ns())?;
                 let ack = QuiesceAckPayload {
+                    freeze_id,
                     state_code: self.comm.quiesce.state_code(),
                     freeze_duration_us: dur_us,
                 };
@@ -1008,9 +1037,20 @@ impl InfiniService {
                 Ok(())
             }
             INTRO_OP_QUIESCE_THAW => {
-                self.comm.quiesce.request_thaw(req_id)?;
-                self.comm.quiesce.ack_thawed(req_id)?;
+                let freeze_id = if payload.is_empty() {
+                    req_id
+                } else {
+                    let t: QuiesceThawPayload = serde_json::from_slice(payload)?;
+                    t.freeze_id.unwrap_or(req_id)
+                };
+                self.comm.quiesce.request_thaw(freeze_id)?;
+                let thaw_errs = self.comm.quiesce.thaw_all_frozen_mounts();
+                self.comm.quiesce.ack_thawed(freeze_id)?;
+                if !thaw_errs.is_empty() {
+                    warn!("Quiesce thaw completed with {} mount error(s)", thaw_errs.len());
+                }
                 let ack = QuiesceAckPayload {
+                    freeze_id,
                     state_code: self.comm.quiesce.state_code(),
                     freeze_duration_us: self.comm.quiesce.freeze_duration_us,
                 };
@@ -1026,16 +1066,32 @@ impl InfiniService {
                 Ok(())
             }
             INTRO_OP_WINDOW_GEOMETRY => {
-                // Support both host-initiated geometry snapshot requests (empty payload or
-                // `{"request":true}` / `{"type":"window_geometry_request"}`) and single-window
-                // upsert frames for backward compatibility.
+                // Support both host-initiated geometry snapshot requests (empty payload,
+                // `{"request":true}`, `{"type":"window_geometry_request"}`, or a signed
+                // envelope wrapping one) and single-window upsert frames for backward compatibility.
                 let is_snapshot_request = payload.is_empty()
                     || serde_json::from_slice::<serde_json::Value>(payload)
                         .ok()
                         .map(|v| {
-                            v.get("request").and_then(|r| r.as_bool()) == Some(true)
+                            if v.get("request").and_then(|r| r.as_bool()) == Some(true)
                                 || v.get("type").and_then(|t| t.as_str())
                                     == Some("window_geometry_request")
+                            {
+                                return true;
+                            }
+                            if v.get("type").and_then(|t| t.as_str()) == Some("signed") {
+                                if let Some(inner_str) = v.get("payload").and_then(|p| p.as_str()) {
+                                    if let Ok(inner) =
+                                        serde_json::from_str::<serde_json::Value>(inner_str)
+                                    {
+                                        return inner.get("request").and_then(|r| r.as_bool())
+                                            == Some(true)
+                                            || inner.get("type").and_then(|t| t.as_str())
+                                                == Some("window_geometry_request");
+                                    }
+                                }
+                            }
+                            false
                         })
                         .unwrap_or(false);
 
@@ -1175,5 +1231,93 @@ impl InfiniService {
         );
         self.comm.send_frame(&resp)?;
         Ok(())
+    }
+}
+
+/// Execute `EXEC_OP_RUN` directly via `tokio::process::Command::new(&req.command).args(&req.args)`
+/// without shell string joining, preventing shell metacharacter interpretation/injection.
+async fn execute_direct_exec(req: &ExecRequest) -> Result<(Vec<u8>, Vec<u8>, i32)> {
+    use std::process::Stdio;
+
+    if req.command.is_empty() {
+        return Err(anyhow!("exec command must be non-empty"));
+    }
+
+    let mut cmd = tokio::process::Command::new(&req.command);
+    cmd.args(&req.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("INFINISERVICE_SHARED_SECRET");
+
+    if !req.cwd.is_empty() {
+        cmd.current_dir(&req.cwd);
+    }
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("failed to spawn '{}': {}", req.command, e))?;
+    let pid = child.id().unwrap_or(0);
+    let timeout = Duration::from_millis((req.timeout_ms as u64).max(1));
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok((
+            output.stdout,
+            output.stderr,
+            output.status.code().unwrap_or(-1),
+        )),
+        Ok(Err(e)) => Err(anyhow!("failed waiting for '{}': {}", req.command, e)),
+        Err(_) => {
+            // `child` is dropped when the timeout future drops (`kill_on_drop(true)`),
+            // and on Unix we also signal the entire process group to avoid orphaned children.
+            if pid > 0 {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .output();
+                }
+            }
+            Err(anyhow!(
+                "direct exec '{}' timed out after {:?}",
+                req.command,
+                timeout
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_exec_passes_shell_metacharacters_literally() {
+        let req = ExecRequest {
+            exec_id: 99,
+            command: "/bin/echo".to_string(),
+            args: vec![
+                "safe; echo INJECTED | cat $(id)".to_string(),
+                "$HOME".to_string(),
+            ],
+            cwd: String::new(),
+            timeout_ms: 5000,
+        };
+        let (stdout, stderr, exit_code) = execute_direct_exec(&req).await.unwrap();
+        assert_eq!(exit_code, 0);
+        assert!(stderr.is_empty());
+        let out = String::from_utf8(stdout).unwrap();
+        assert_eq!(out.trim(), "safe; echo INJECTED | cat $(id) $HOME");
     }
 }

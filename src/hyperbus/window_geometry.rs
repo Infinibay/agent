@@ -106,6 +106,126 @@ impl WindowGeometrySnapshot {
     }
 }
 
+/// Returns true if an environment variable name holds agent/service secrets and
+/// must NEVER be passed into an unprivileged interactive user-session helper process.
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper == "INFINISERVICE_SHARED_SECRET"
+        || upper == "INFINIBAY_AGENT_HMAC_SECRET"
+        || upper == "INFINISERVICE_HMAC_MASTER_SECRET"
+        || (upper.starts_with("INFINISERVICE_") && upper.contains("SECRET"))
+        || (upper.starts_with("INFINIBAY_") && upper.contains("SECRET"))
+}
+
+/// Build a Windows `CREATE_UNICODE_ENVIRONMENT` double-NUL-terminated UTF-16 environment
+/// block from `(key, value)` pairs, explicitly omitting sensitive service variables such as
+/// `INFINISERVICE_SHARED_SECRET` and sorting keys case-insensitively as required by Win32.
+pub fn build_sanitized_unicode_env_block<I>(vars: I) -> Vec<u16>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut entries: Vec<(String, String)> = vars
+        .into_iter()
+        .filter(|(k, v)| !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0'))
+        .filter(|(k, _)| !is_sensitive_env_key(k))
+        .collect();
+    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in entries {
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
+        block.push(0u16);
+    }
+    if block.is_empty() {
+        block.push(0u16);
+    }
+    block.push(0u16);
+    block
+}
+
+/// Decode a Windows double-NUL-terminated UTF-16 environment block into `(key, value)` pairs.
+pub fn decode_unicode_env_block(units: &[u16]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < units.len() {
+        let end = units[start..]
+            .iter()
+            .position(|&u| u == 0)
+            .map(|p| start + p)
+            .unwrap_or(units.len());
+        if end == start {
+            break;
+        }
+        let entry = String::from_utf16_lossy(&units[start..end]);
+        if let Some((k, v)) = entry.split_once('=') {
+            if !k.is_empty() {
+                out.push((k.to_string(), v.to_string()));
+            }
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// Generic bounded pipe-drain loop used to drain child stdout BEFORE waiting for exit,
+/// preventing deadlocks when JSON + base64 icon output exceeds the OS pipe buffer (~4 KiB).
+#[allow(dead_code)]
+pub(crate) fn drain_pipe_before_exit<FRead, FExited>(
+    max_store_bytes: usize,
+    timeout: std::time::Duration,
+    mut try_read_chunk: FRead,
+    mut poll_exited: FExited,
+) -> Option<Vec<u8>>
+where
+    FRead: FnMut(&mut [u8]) -> std::io::Result<usize>,
+    FExited: FnMut() -> bool,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    let mut raw = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        let mut drained_any = false;
+        loop {
+            match try_read_chunk(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    drained_any = true;
+                    if raw.len() < max_store_bytes {
+                        let keep = n.min(max_store_bytes - raw.len());
+                        raw.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        if poll_exited() {
+            // Final non-blocking drain after child exit to collect any trailing bytes.
+            while let Ok(n) = try_read_chunk(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if raw.len() < max_store_bytes {
+                    let keep = n.min(max_store_bytes - raw.len());
+                    raw.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            return Some(raw);
+        }
+
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+
+        if !drained_any {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 /// Compact pure-Rust standard Base64 encoder (avoids extra crate dependencies).
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1037,19 +1157,20 @@ fn collect_via_interactive_user_session(
 ) -> Option<WindowGeometrySnapshot> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use winapi::shared::minwindef::{BOOL, DWORD, FALSE, TRUE};
+    use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPVOID, TRUE};
     use winapi::shared::ntdef::HANDLE;
     use winapi::um::fileapi::ReadFile;
     use winapi::um::handleapi::{CloseHandle, SetHandleInformation};
-    use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryA};
+    use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA};
     use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
-    use winapi::um::namedpipeapi::CreatePipe;
+    use winapi::um::namedpipeapi::{CreatePipe, PeekNamedPipe};
     use winapi::um::processthreadsapi::{
         CreateProcessAsUserW, TerminateProcess, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use winapi::um::synchapi::WaitForSingleObject;
     use winapi::um::winbase::{
-        CREATE_NO_WINDOW, HANDLE_FLAG_INHERIT, STARTF_USESTDHANDLES, WAIT_OBJECT_0,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, HANDLE_FLAG_INHERIT, STARTF_USESTDHANDLES,
+        WAIT_OBJECT_0,
     };
 
     let exe = std::env::current_exe().ok()?;
@@ -1070,15 +1191,26 @@ fn collect_via_interactive_user_session(
         }
         let sym = GetProcAddress(wts, b"WTSQueryUserToken\0".as_ptr() as *const i8);
         if sym.is_null() {
+            let _ = FreeLibrary(wts);
             return None;
         }
         type WtsQueryUserTokenFn = unsafe extern "system" fn(DWORD, *mut HANDLE) -> BOOL;
         let wts_query: WtsQueryUserTokenFn = std::mem::transmute(sym);
 
         let mut user_token: HANDLE = std::ptr::null_mut();
-        if wts_query(session_id, &mut user_token) == 0 || user_token.is_null() {
+        let got_token = wts_query(session_id, &mut user_token) != 0 && !user_token.is_null();
+        let _ = FreeLibrary(wts);
+        if !got_token {
             return None;
         }
+
+        // Build a sanitized Unicode environment block for `user_token` (preferring
+        // `CreateEnvironmentBlock(user_token, FALSE)` and ALWAYS stripping
+        // `INFINISERVICE_SHARED_SECRET` and related service secrets before spawning
+        // into the untrusted interactive user session).
+        let user_vars = query_user_env_vars(user_token)
+            .unwrap_or_else(|| std::env::vars().collect());
+        let mut env_block = build_sanitized_unicode_env_block(user_vars);
 
         let mut sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
@@ -1108,8 +1240,8 @@ fn collect_via_interactive_user_session(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             TRUE,
-            CREATE_NO_WINDOW,
-            std::ptr::null_mut(),
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_mut_ptr() as LPVOID,
             std::ptr::null(),
             &mut si,
             &mut pi,
@@ -1122,36 +1254,57 @@ fn collect_via_interactive_user_session(
             return None;
         }
 
-        let wait_rc = WaitForSingleObject(pi.hProcess, 2500);
-        if wait_rc != WAIT_OBJECT_0 {
-            let _ = TerminateProcess(pi.hProcess, 1);
-            let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
-            let _ = CloseHandle(read_pipe);
-            return None;
-        }
+        // Drain `read_pipe` continuously BEFORE waiting for child exit so payloads
+        // larger than the 4 KiB Win32 anonymous pipe buffer (JSON + base64 icons)
+        // never deadlock `WriteFile` against `WaitForSingleObject`.
+        let raw_opt = drain_pipe_before_exit(
+            64 * 1024,
+            std::time::Duration::from_millis(2500),
+            |buf| {
+                let mut avail: DWORD = 0;
+                let peek_ok = PeekNamedPipe(
+                    read_pipe,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                );
+                if peek_ok == 0 || avail == 0 {
+                    return Ok(0);
+                }
+                let to_read = (avail as usize).min(buf.len()) as DWORD;
+                let mut n_read: DWORD = 0;
+                let ok = ReadFile(
+                    read_pipe,
+                    buf.as_mut_ptr().cast(),
+                    to_read,
+                    &mut n_read,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 {
+                    Ok(0)
+                } else {
+                    Ok(n_read as usize)
+                }
+            },
+            || WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0,
+        );
+
+        let raw = match raw_opt {
+            Some(bytes) => bytes,
+            None => {
+                let _ = TerminateProcess(pi.hProcess, 1);
+                let _ = WaitForSingleObject(pi.hProcess, 250);
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+                let _ = CloseHandle(read_pipe);
+                return None;
+            }
+        };
+
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
-
-        let mut raw = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 4096];
-        loop {
-            let mut n_read: DWORD = 0;
-            let ok = ReadFile(
-                read_pipe,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as DWORD,
-                &mut n_read,
-                std::ptr::null_mut(),
-            );
-            if ok == 0 || n_read == 0 {
-                break;
-            }
-            raw.extend_from_slice(&chunk[..n_read as usize]);
-            if raw.len() >= 64 * 1024 {
-                break;
-            }
-        }
         let _ = CloseHandle(read_pipe);
 
         let mut snap: WindowGeometrySnapshot = serde_json::from_slice(&raw).ok()?;
@@ -1163,6 +1316,56 @@ fn collect_via_interactive_user_session(
             None
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn query_user_env_vars(
+    user_token: winapi::shared::ntdef::HANDLE,
+) -> Option<Vec<(String, String)>> {
+    use winapi::shared::minwindef::{BOOL, FALSE, LPVOID};
+    use winapi::shared::ntdef::HANDLE;
+    use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA};
+
+    let userenv = LoadLibraryA(b"userenv.dll\0".as_ptr() as *const i8);
+    if userenv.is_null() {
+        return None;
+    }
+    let create_sym = GetProcAddress(userenv, b"CreateEnvironmentBlock\0".as_ptr() as *const i8);
+    let destroy_sym = GetProcAddress(userenv, b"DestroyEnvironmentBlock\0".as_ptr() as *const i8);
+    if create_sym.is_null() || destroy_sym.is_null() {
+        let _ = FreeLibrary(userenv);
+        return None;
+    }
+
+    type CreateEnvBlockFn = unsafe extern "system" fn(*mut LPVOID, HANDLE, BOOL) -> BOOL;
+    type DestroyEnvBlockFn = unsafe extern "system" fn(LPVOID) -> BOOL;
+    let create_env: CreateEnvBlockFn = std::mem::transmute(create_sym);
+    let destroy_env: DestroyEnvBlockFn = std::mem::transmute(destroy_sym);
+
+    let mut env_ptr: LPVOID = std::ptr::null_mut();
+    if create_env(&mut env_ptr, user_token, FALSE) == 0 || env_ptr.is_null() {
+        let _ = FreeLibrary(userenv);
+        return None;
+    }
+
+    // Walk double-NUL-terminated UTF-16 block (capped at 64 KiB of u16 units defensively).
+    let base = env_ptr as *const u16;
+    let mut len = 0usize;
+    const MAX_UNITS: usize = 65536;
+    while len + 1 < MAX_UNITS {
+        let cur = *base.add(len);
+        let next = *base.add(len + 1);
+        len += 1;
+        if cur == 0 && next == 0 {
+            len += 1;
+            break;
+        }
+    }
+    let slice = std::slice::from_raw_parts(base, len);
+    let vars = decode_unicode_env_block(slice);
+    let _ = destroy_env(env_ptr);
+    let _ = FreeLibrary(userenv);
+    Some(vars)
 }
 
 #[cfg(test)]
@@ -1252,5 +1455,58 @@ mod tests {
         snap.sanitize();
         assert_eq!(snap.icons.len(), 1);
         assert!(snap.icons.contains_key("explorer.exe"));
+    }
+
+    #[test]
+    fn sanitized_env_block_strips_shared_secret_and_preserves_safe_vars() {
+        let block = build_sanitized_unicode_env_block(vec![
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+            (
+                "INFINISERVICE_SHARED_SECRET".to_string(),
+                "top-secret-hmac-key".to_string(),
+            ),
+            (
+                "infiniservice_shared_secret".to_string(),
+                "lower-case-secret".to_string(),
+            ),
+            (
+                "INFINIBAY_AGENT_HMAC_SECRET".to_string(),
+                "master-secret".to_string(),
+            ),
+            ("USERNAME".to_string(), "alice".to_string()),
+        ]);
+        // Must be double-NUL terminated for Win32 CREATE_UNICODE_ENVIRONMENT
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = decode_unicode_env_block(&block);
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded.iter().all(|(k, _)| !k.to_ascii_uppercase().contains("SECRET")));
+        assert!(decoded.iter().any(|(k, v)| k == "SystemRoot" && v == r"C:\Windows"));
+        assert!(decoded.iter().any(|(k, v)| k == "USERNAME" && v == "alice"));
+    }
+
+    #[test]
+    fn drain_pipe_before_exit_handles_payloads_larger_than_4k_without_deadlock() {
+        // Simulate a child that cannot exit until all 16 KiB (> 4 KiB OS pipe buffer)
+        // have been drained from the pipe.
+        let payload = vec![b'X'; 16 * 1024];
+        let cursor = std::cell::Cell::new(0usize);
+        let drained = drain_pipe_before_exit(
+            64 * 1024,
+            std::time::Duration::from_millis(500),
+            |buf| {
+                let pos = cursor.get();
+                if pos >= payload.len() {
+                    return Ok(0);
+                }
+                let n = (payload.len() - pos).min(2048).min(buf.len());
+                buf[..n].copy_from_slice(&payload[pos..pos + n]);
+                cursor.set(pos + n);
+                Ok(n)
+            },
+            || cursor.get() >= payload.len(),
+        )
+        .expect("pipe drain should complete before timeout");
+        assert_eq!(drained.len(), 16 * 1024);
+        assert_eq!(drained, payload);
     }
 }
