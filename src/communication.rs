@@ -376,20 +376,22 @@ impl HyperBusCommunicator {
     /// Publish a top-level window geometry snapshot on `HBUS_CHAN_INTROSPECTION / INTRO_OP_WINDOW_GEOMETRY`
     /// so the host can apply server-side privacy blur to application windows while keeping the
     /// desktop background and taskbar crisp.
+    ///
+    /// Respects the active transport's maximum payload size (`64 KiB` on PCIe SHM, `4 MiB` on
+    /// `VsockFallback`). If the serialized snapshot with icons exceeds the transport limit,
+    /// icons are gracefully stripped so reliable window rects are still delivered.
     pub fn publish_window_geometry(&mut self, snapshot: &WindowGeometrySnapshot) -> Result<u64> {
         let epoch = self.session_epoch();
+        let max_payload: usize = match self.transport_mode() {
+            Some(TransportMode::PcieShm) => HBUS_MAX_PAYLOAD_BYTES as usize,
+            _ => HBUS_VSOCK_MAX_PAYLOAD_BYTES as usize,
+        };
         let req_id = self
             .transport
             .as_ref()
             .ok_or_else(|| anyhow!("HyperBus not connected"))?
             .next_req_id();
-        let payload = serde_json::to_vec(snapshot)?;
-        if payload.len() > HBUS_MAX_PAYLOAD_BYTES as usize {
-            return Err(anyhow!(
-                "window geometry payload exceeds HBUS_MAX_PAYLOAD_BYTES ({})",
-                payload.len()
-            ));
-        }
+        let payload = serialize_bounded_window_geometry(snapshot, max_payload)?;
         let frame = HBusRpcFrame::new(
             HBUS_CHAN_INTROSPECTION,
             INTRO_OP_WINDOW_GEOMETRY,
@@ -481,6 +483,44 @@ impl HyperBusCommunicator {
         );
         self.send_frame(&frame)
     }
+}
+
+/// Serialize a `WindowGeometrySnapshot` to JSON bounded by `max_payload`.
+/// If including app icons exceeds `max_payload` (e.g. on 64 KiB PCIe SHM slots),
+/// gracefully strips icons while preserving `reliable` and all window rects.
+pub(crate) fn serialize_bounded_window_geometry(
+    snapshot: &WindowGeometrySnapshot,
+    max_payload: usize,
+) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(snapshot)?;
+    if payload.len() <= max_payload {
+        return Ok(payload);
+    }
+
+    if !snapshot.icons.is_empty() {
+        warn!(
+            "Window geometry payload ({} B) exceeds transport limit ({} B); stripping {} icons to preserve reliable window rects",
+            payload.len(),
+            max_payload,
+            snapshot.icons.len()
+        );
+        let stripped = snapshot.without_icons();
+        let stripped_payload = serde_json::to_vec(&stripped)?;
+        if stripped_payload.len() <= max_payload {
+            return Ok(stripped_payload);
+        }
+        return Err(anyhow!(
+            "window geometry payload still exceeds transport limit after stripping icons ({} > {} B)",
+            stripped_payload.len(),
+            max_payload
+        ));
+    }
+
+    Err(anyhow!(
+        "window geometry payload exceeds transport limit ({} > {} B)",
+        payload.len(),
+        max_payload
+    ))
 }
 
 /// Serialize a `CommandResponse` to JSON bounded by `max_payload`, truncating both
@@ -780,5 +820,53 @@ mod tests {
         assert!(wire.len() <= 1024);
         let parsed: CommandResponse = serde_json::from_slice(&wire).unwrap();
         assert!(parsed.data.is_none());
+    }
+
+    #[test]
+    fn window_geometry_uses_vsock_limit_and_strips_icons_on_64k_shm_limit() {
+        let mut icons = std::collections::HashMap::new();
+        let mut rects = Vec::with_capacity(64);
+        for i in 0..16 {
+            icons.insert(format!("app{}.exe", i), "B".repeat(6144));
+        }
+        for i in 0..64 {
+            rects.push(WindowRect {
+                x: (i * 12) as i32,
+                y: (i * 8) as i32,
+                width: 800,
+                height: 600,
+                kind: WindowKind::App,
+                icon_id: Some(format!("app{}.exe", i % 16)),
+            });
+        }
+        let snap = WindowGeometrySnapshot {
+            screen_width: 1920,
+            screen_height: 1080,
+            reliable: true,
+            source: "win32".to_string(),
+            captured_at_ns: 999,
+            rects,
+            icons,
+        };
+
+        // On VsockFallback (4 MiB limit), full snapshot with all 16 icons fits intact.
+        let vsock_wire =
+            serialize_bounded_window_geometry(&snap, HBUS_VSOCK_MAX_PAYLOAD_BYTES as usize)
+                .expect("vsock payload should fit intact");
+        assert!(vsock_wire.len() > HBUS_MAX_PAYLOAD_BYTES as usize);
+        let vsock_parsed: WindowGeometrySnapshot = serde_json::from_slice(&vsock_wire).unwrap();
+        assert!(vsock_parsed.reliable);
+        assert_eq!(vsock_parsed.rects.len(), 64);
+        assert_eq!(vsock_parsed.icons.len(), 16);
+
+        // On PCIe SHM (64 KiB limit), icons are stripped gracefully while keeping reliable rects.
+        let shm_wire = serialize_bounded_window_geometry(&snap, HBUS_MAX_PAYLOAD_BYTES as usize)
+            .expect("64 KiB SHM fallback should strip icons and succeed");
+        assert!(shm_wire.len() <= HBUS_MAX_PAYLOAD_BYTES as usize);
+        let shm_parsed: WindowGeometrySnapshot = serde_json::from_slice(&shm_wire).unwrap();
+        assert!(shm_parsed.reliable);
+        assert_eq!(shm_parsed.rects.len(), 64);
+        assert!(shm_parsed.icons.is_empty());
+        assert!(shm_parsed.rects.iter().all(|r| r.icon_id.is_none()));
     }
 }

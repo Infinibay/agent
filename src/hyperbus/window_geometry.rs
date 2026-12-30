@@ -61,6 +61,11 @@ pub struct WindowGeometrySnapshot {
     pub icons: HashMap<String, String>,
 }
 
+/// Maximum stdout bytes captured from the Windows Session-1 window-geometry helper.
+/// Sized to comfortably hold 16 base64 PNG icons (up to ~128 KiB) + 64 window rects (~10 KiB)
+/// without truncating JSON mid-payload while keeping memory strictly bounded.
+pub const SESSION_HELPER_MAX_STDOUT_BYTES: usize = 256 * 1024;
+
 impl WindowGeometrySnapshot {
     /// Construct a fail-closed snapshot indicating reliable geometry is unavailable.
     pub fn unreliable(source: impl Into<String>, captured_at_ns: u64) -> Self {
@@ -73,6 +78,17 @@ impl WindowGeometrySnapshot {
             rects: Vec::new(),
             icons: HashMap::new(),
         }
+    }
+
+    /// Return a copy with all base64 PNG icons stripped while preserving `reliable`
+    /// and all window bounding boxes (used as a fallback when a transport has a 64 KiB cap).
+    pub fn without_icons(&self) -> Self {
+        let mut copy = self.clone();
+        copy.icons.clear();
+        for rect in &mut copy.rects {
+            rect.icon_id = None;
+        }
+        copy
     }
 
     /// Cap and sanitize rects and icons so payloads stay compact inside one HyperBus slot.
@@ -958,9 +974,10 @@ mod win_icons {
 
 #[cfg(target_os = "windows")]
 fn collect_windows_window_geometry(now_ns: u64) -> WindowGeometrySnapshot {
+    use std::sync::{Once, OnceLock};
     use winapi::shared::minwindef::{BOOL, DWORD, LPARAM, TRUE};
     use winapi::shared::windef::{HWND, RECT};
-    use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryA};
+    use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA};
     use winapi::um::processthreadsapi::{GetCurrentProcessId, ProcessIdToSessionId};
     use winapi::um::winbase::WTSGetActiveConsoleSessionId;
     use winapi::um::winuser::{
@@ -968,9 +985,11 @@ fn collect_windows_window_geometry(now_ns: u64) -> WindowGeometrySnapshot {
         IsWindowVisible, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
     };
 
-    // Enable per-monitor DPI awareness (v2) dynamically so coordinates match physical
-    // framebuffer pixels (e.g. 1920x1080) even under 125%/150% Windows DPI scaling.
-    unsafe {
+    // Enable per-monitor DPI awareness (v2) once per process so coordinates match physical
+    // framebuffer pixels (e.g. 1920x1080) even under 125%/150% Windows DPI scaling,
+    // without leaking `user32.dll` loader reference counts on every poll.
+    static DPI_AWARENESS_INIT: Once = Once::new();
+    DPI_AWARENESS_INIT.call_once(|| unsafe {
         let user32 = LoadLibraryA(b"user32.dll\0".as_ptr() as *const i8);
         if !user32.is_null() {
             let sym = GetProcAddress(
@@ -982,8 +1001,9 @@ fn collect_windows_window_geometry(now_ns: u64) -> WindowGeometrySnapshot {
                 let f: SetDpiFn = std::mem::transmute(sym);
                 let _ = f(-4isize);
             }
+            let _ = FreeLibrary(user32);
         }
-    }
+    });
 
     let mut my_session: DWORD = 0;
     let pid_ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) };
@@ -1003,19 +1023,22 @@ fn collect_windows_window_geometry(now_ns: u64) -> WindowGeometrySnapshot {
 
     type DwmGetWindowAttributeFn =
         unsafe extern "system" fn(HWND, DWORD, *mut std::ffi::c_void, DWORD) -> i32;
-    let dwm_get_attr: Option<DwmGetWindowAttributeFn> = unsafe {
+    // Resolve `DwmGetWindowAttribute` once per process (keeping one module ref only if resolved).
+    static DWM_GET_ATTR: OnceLock<Option<DwmGetWindowAttributeFn>> = OnceLock::new();
+    let dwm_get_attr: Option<DwmGetWindowAttributeFn> = *DWM_GET_ATTR.get_or_init(|| unsafe {
         let dwm = LoadLibraryA(b"dwmapi.dll\0".as_ptr() as *const i8);
         if dwm.is_null() {
             None
         } else {
             let sym = GetProcAddress(dwm, b"DwmGetWindowAttribute\0".as_ptr() as *const i8);
             if sym.is_null() {
+                let _ = FreeLibrary(dwm);
                 None
             } else {
                 Some(std::mem::transmute(sym))
             }
         }
-    };
+    });
 
     struct EnumCtx {
         rects: Vec<WindowRect>,
@@ -1159,8 +1182,8 @@ fn collect_via_interactive_user_session(
     use std::os::windows::ffi::OsStrExt;
     use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPVOID, TRUE};
     use winapi::shared::ntdef::HANDLE;
-    use winapi::um::fileapi::ReadFile;
-    use winapi::um::handleapi::{CloseHandle, SetHandleInformation};
+    use winapi::um::fileapi::{CreateFileA, ReadFile, OPEN_EXISTING};
+    use winapi::um::handleapi::{CloseHandle, SetHandleInformation, INVALID_HANDLE_VALUE};
     use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryA};
     use winapi::um::minwinbase::SECURITY_ATTRIBUTES;
     use winapi::um::namedpipeapi::{CreatePipe, PeekNamedPipe};
@@ -1172,6 +1195,7 @@ fn collect_via_interactive_user_session(
         CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, HANDLE_FLAG_INHERIT, STARTF_USESTDHANDLES,
         WAIT_OBJECT_0,
     };
+    use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_WRITE};
 
     let exe = std::env::current_exe().ok()?;
     let cmd_str = format!("\"{}\" --collect-window-geometry", exe.display());
@@ -1225,12 +1249,28 @@ fn collect_via_interactive_user_session(
         }
         let _ = SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
+        // Isolate child stderr to NUL so warnings/CRT messages NEVER corrupt the stdout JSON pipe.
+        let nul_stderr = CreateFileA(
+            b"NUL\0".as_ptr() as *const i8,
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &mut sa,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        let stderr_handle = if nul_stderr == INVALID_HANDLE_VALUE {
+            std::ptr::null_mut()
+        } else {
+            nul_stderr
+        };
+
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as DWORD;
         si.lpDesktop = desktop_wide.as_mut_ptr();
         si.dwFlags = STARTF_USESTDHANDLES;
         si.hStdOutput = write_pipe;
-        si.hStdError = write_pipe;
+        si.hStdError = stderr_handle;
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let created = CreateProcessAsUserW(
@@ -1248,6 +1288,9 @@ fn collect_via_interactive_user_session(
         );
         let _ = CloseHandle(user_token);
         let _ = CloseHandle(write_pipe);
+        if !stderr_handle.is_null() {
+            let _ = CloseHandle(stderr_handle);
+        }
 
         if created == FALSE {
             let _ = CloseHandle(read_pipe);
@@ -1258,7 +1301,7 @@ fn collect_via_interactive_user_session(
         // larger than the 4 KiB Win32 anonymous pipe buffer (JSON + base64 icons)
         // never deadlock `WriteFile` against `WaitForSingleObject`.
         let raw_opt = drain_pipe_before_exit(
-            64 * 1024,
+            SESSION_HELPER_MAX_STDOUT_BYTES,
             std::time::Duration::from_millis(2500),
             |buf| {
                 let mut avail: DWORD = 0;
@@ -1508,5 +1551,72 @@ mod tests {
         .expect("pipe drain should complete before timeout");
         assert_eq!(drained.len(), 16 * 1024);
         assert_eq!(drained, payload);
+    }
+
+    #[test]
+    fn session_helper_stdout_cap_handles_16_large_icons_and_64_rects_without_truncation() {
+        let mut icons = HashMap::new();
+        let mut rects = Vec::with_capacity(64);
+        for i in 0..16 {
+            let id = format!("app{}.exe", i);
+            // 6 KiB base64 PNG per icon -> ~96 KiB total (> old 64 KiB cap)
+            icons.insert(id, "A".repeat(6144));
+        }
+        for i in 0..64 {
+            rects.push(WindowRect {
+                x: (i * 10) as i32,
+                y: (i * 5) as i32,
+                width: 640,
+                height: 480,
+                kind: WindowKind::App,
+                icon_id: Some(format!("app{}.exe", i % 16)),
+            });
+        }
+        let snap = WindowGeometrySnapshot {
+            screen_width: 1920,
+            screen_height: 1080,
+            reliable: true,
+            source: "win32".to_string(),
+            captured_at_ns: 12345,
+            rects,
+            icons,
+        };
+        let encoded = serde_json::to_vec(&snap).unwrap();
+        assert!(
+            encoded.len() > 64 * 1024,
+            "test fixture should exceed legacy 64 KiB cap (got {} B)",
+            encoded.len()
+        );
+        assert!(encoded.len() <= SESSION_HELPER_MAX_STDOUT_BYTES);
+
+        let cursor = std::cell::Cell::new(0usize);
+        let drained = drain_pipe_before_exit(
+            SESSION_HELPER_MAX_STDOUT_BYTES,
+            std::time::Duration::from_millis(500),
+            |buf| {
+                let pos = cursor.get();
+                if pos >= encoded.len() {
+                    return Ok(0);
+                }
+                let n = (encoded.len() - pos).min(4096).min(buf.len());
+                buf[..n].copy_from_slice(&encoded[pos..pos + n]);
+                cursor.set(pos + n);
+                Ok(n)
+            },
+            || cursor.get() >= encoded.len(),
+        )
+        .expect("pipe drain must complete without truncation");
+
+        let decoded: WindowGeometrySnapshot =
+            serde_json::from_slice(&drained).expect("full >64 KiB JSON must parse cleanly");
+        assert!(decoded.reliable);
+        assert_eq!(decoded.rects.len(), 64);
+        assert_eq!(decoded.icons.len(), 16);
+
+        let stripped = decoded.without_icons();
+        assert!(stripped.reliable);
+        assert_eq!(stripped.rects.len(), 64);
+        assert!(stripped.icons.is_empty());
+        assert!(stripped.rects.iter().all(|r| r.icon_id.is_none()));
     }
 }

@@ -1,4 +1,4 @@
-# Infiniservice Windows Installation Script
+﻿# Infiniservice Windows Installation Script
 # This script installs and configures the Infiniservice on Windows VMs
 
 param(
@@ -422,13 +422,44 @@ if ($ServiceArgs) {
     $ServiceCommand = "`"$DestExe`""
 }
 
+# Ensure VirtIO Socket Winsock Provider service (`VirtioSocketWSP`) is set to auto-start
+# and running before creating/starting Infiniservice so `viosocklib.dll` is registered in
+# the Winsock2 catalog (prevents WSAEAFNOSUPPORT / WSAEINVAL catalog cache wedge).
+$HasVirtioSocketWsp = $false
+$WspService = Get-Service -Name "VirtioSocketWSP" -ErrorAction SilentlyContinue
+if ($WspService) {
+    $HasVirtioSocketWsp = $true
+    Write-Log "Detected VirtioSocketWSP service (Status: $($WspService.Status)); configuring auto-start..." "INFO"
+    $WspCfg = sc.exe config VirtioSocketWSP start= auto 2>&1
+    Write-Log "VirtioSocketWSP sc config result: $WspCfg" "DEBUG"
+    if ($WspService.Status -ne "Running") {
+        try {
+            Start-Service -Name "VirtioSocketWSP" -ErrorAction Stop
+            Start-Sleep -Seconds 2
+            $WspAfter = Get-Service -Name "VirtioSocketWSP" -ErrorAction SilentlyContinue
+            Write-Log "[OK] VirtioSocketWSP started (Status: $($WspAfter.Status))" "SUCCESS"
+        } catch {
+            Write-Log "[WARNING] Could not start VirtioSocketWSP before Infiniservice: $_" "WARNING"
+        }
+    } else {
+        Write-Log "[OK] VirtioSocketWSP is already running" "SUCCESS"
+    }
+} else {
+    Write-Log "VirtioSocketWSP service not installed on this VM (skipping SCM dependency)" "INFO"
+}
+
 Write-Log "[CONFIG] Creating Windows service..." "INFO"
 Write-Log "Service name: $ServiceName" "INFO"
 Write-Log "Display name: $ServiceDisplayName" "INFO"
 Write-Log "Binary path: $ServiceCommand" "INFO"
 Write-Log "Start type: auto" "INFO"
 
-$CreateResult = sc.exe create "$ServiceName" binPath= "$ServiceCommand" DisplayName= "$ServiceDisplayName" start= auto 2>&1
+if ($HasVirtioSocketWsp) {
+    Write-Log "Service dependency: VirtioSocketWSP" "INFO"
+    $CreateResult = sc.exe create "$ServiceName" binPath= "$ServiceCommand" DisplayName= "$ServiceDisplayName" start= auto depend= VirtioSocketWSP 2>&1
+} else {
+    $CreateResult = sc.exe create "$ServiceName" binPath= "$ServiceCommand" DisplayName= "$ServiceDisplayName" start= auto 2>&1
+}
 Write-Log "SC.exe output: $CreateResult" "INFO"
 Write-Log "SC.exe exit code: $LASTEXITCODE" "INFO"
 
@@ -755,9 +786,15 @@ Write-Log "Architecture: $env:PROCESSOR_ARCHITECTURE" "DEBUG"
 Write-Log "Available Memory: $((Get-WmiObject -Class Win32_OperatingSystem | Select-Object -ExpandProperty FreePhysicalMemory) / 1024) MB" "DEBUG"
 Write-Log "System Drive Free Space: $((Get-WmiObject -Class Win32_LogicalDisk -Filter "DeviceID='C:'" | Select-Object -ExpandProperty FreeSpace) / 1GB) GB" "DEBUG"
 
-# Check for VirtIO Serial driver
+# Check for VirtIO Socket & Serial drivers
 Write-Log "" "DEBUG"
-Write-Log "=== VIRTIO SERIAL CHECK ===" "DEBUG"
+Write-Log "=== VIRTIO DRIVER & VSOCK CHECK ===" "DEBUG"
+$WspDiag = Get-Service -Name "VirtioSocketWSP" -ErrorAction SilentlyContinue
+if ($WspDiag) {
+    Write-Log "VirtioSocketWSP service: Status=$($WspDiag.Status), StartType=$($WspDiag.StartType)" "DEBUG"
+} else {
+    Write-Log "VirtioSocketWSP service not present" "WARNING"
+}
 $VirtioDevices = Get-WmiObject -Class Win32_PnPEntity | Where-Object {$_.Name -like "*VirtIO*" -or $_.Name -like "*virtio*"}
 if ($VirtioDevices) {
     foreach ($Device in $VirtioDevices) {

@@ -453,13 +453,148 @@ impl Drop for VsockListener {
 }
 
 // ============================================================================
+// Winsock2 Catalog Refresh State Machine (cross-platform testable for Win32)
+// ============================================================================
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) mod winsock_catalog {
+    use anyhow::{anyhow, Result};
+    use std::sync::Mutex;
+
+    pub const WSAEAFNOSUPPORT: i32 = 10047;
+    pub const WSAEINVAL: i32 = 10022;
+
+    /// Returns `true` when Winsock2 `socket(af, SOCK_STREAM, 0)` failed because the
+    /// per-process Winsock2 protocol catalog was cached before `VirtioSocketWSP`
+    /// registered `viosocklib.dll` (`WSAEAFNOSUPPORT` / `WSAEINVAL`, virtio-win #1073).
+    pub fn is_stale_catalog_error(wsa_err: i32) -> bool {
+        wsa_err == WSAEAFNOSUPPORT || wsa_err == WSAEINVAL
+    }
+
+    /// Mutex-guarded Winsock2 initialization state supporting `WSACleanup()` +
+    /// `WSAStartup(0x0202)` catalog refresh without wedging the process forever.
+    pub struct WinsockState {
+        initialized: Mutex<bool>,
+    }
+
+    impl WinsockState {
+        pub const fn new() -> Self {
+            Self {
+                initialized: Mutex::new(false),
+            }
+        }
+
+        pub fn ensure_init<FStartup>(&self, mut startup: FStartup) -> i32
+        where
+            FStartup: FnMut() -> i32,
+        {
+            let mut guard = self.initialized.lock().unwrap_or_else(|e| e.into_inner());
+            if !*guard {
+                let rc = startup();
+                if rc == 0 {
+                    *guard = true;
+                }
+                return rc;
+            }
+            0
+        }
+
+        pub fn reinit<FCleanup, FStartup>(
+            &self,
+            mut cleanup: FCleanup,
+            mut startup: FStartup,
+        ) -> i32
+        where
+            FCleanup: FnMut() -> i32,
+            FStartup: FnMut() -> i32,
+        {
+            let mut guard = self.initialized.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                let _ = cleanup();
+                *guard = false;
+            }
+            let rc = startup();
+            if rc == 0 {
+                *guard = true;
+            }
+            rc
+        }
+
+        #[cfg(test)]
+        pub fn is_initialized(&self) -> bool {
+            *self.initialized.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Open a Winsock2 `AF_VSOCK` socket; if `socket()` fails with `WSAEAFNOSUPPORT`
+        /// or `WSAEINVAL`, refresh the Winsock2 catalog via `WSACleanup()` + `WSAStartup()`,
+        /// re-query the address family, and retry once.
+        pub fn open_socket_with_reinit<S, FStartup, FCleanup, FResolveAf, FOpen>(
+            &self,
+            mut startup: FStartup,
+            mut cleanup: FCleanup,
+            mut resolve_af: FResolveAf,
+            mut open_sock: FOpen,
+        ) -> Result<(S, i32)>
+        where
+            FStartup: FnMut() -> i32,
+            FCleanup: FnMut() -> i32,
+            FResolveAf: FnMut() -> i32,
+            FOpen: FnMut(i32) -> std::result::Result<S, i32>,
+        {
+            let init_rc = self.ensure_init(&mut startup);
+            if init_rc != 0 {
+                return Err(anyhow!(
+                    "Win32 WSAStartup(0x0202) failed (WSA error {})",
+                    init_rc
+                ));
+            }
+            let af = resolve_af();
+            match open_sock(af) {
+                Ok(s) => Ok((s, af)),
+                Err(code) if is_stale_catalog_error(code) => {
+                    log::warn!(
+                        "Win32 viosock socket(af={}) failed with WSA error {}; refreshing Winsock2 catalog via WSACleanup + WSAStartup and retrying",
+                        af,
+                        code
+                    );
+                    let reinit_rc = self.reinit(&mut cleanup, &mut startup);
+                    if reinit_rc != 0 {
+                        return Err(anyhow!(
+                            "Win32 viosock socket(af={}) failed (WSA error {}) and Winsock2 reinit failed (WSA error {})",
+                            af,
+                            code,
+                            reinit_rc
+                        ));
+                    }
+                    let retry_af = resolve_af();
+                    match open_sock(retry_af) {
+                        Ok(s) => Ok((s, retry_af)),
+                        Err(retry_code) => Err(anyhow!(
+                            "Win32 viosock socket(af={}) failed after Winsock2 catalog refresh (initial WSA error {}, retry WSA error {})",
+                            retry_af,
+                            code,
+                            retry_code
+                        )),
+                    }
+                }
+                Err(code) => Err(anyhow!(
+                    "Win32 viosock socket(af={}) failed (WSA error {})",
+                    af,
+                    code
+                )),
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Raw Windows `AF_VSOCK` (`viosock.sys`) Stream via Winsock2 FFI (port 4859)
 // ============================================================================
 
 #[cfg(target_os = "windows")]
 mod win_vsock {
+    use super::winsock_catalog::WinsockState;
     use anyhow::{anyhow, Result};
-    use std::sync::Once;
 
     const AF_VSOCK_DEFAULT: i32 = 40;
     const SOCK_STREAM: i32 = 1;
@@ -478,6 +613,8 @@ mod win_vsock {
     const OPEN_EXISTING: u32 = 3;
     const INVALID_HANDLE_VALUE: isize = -1;
 
+    static WINSOCK_STATE: WinsockState = WinsockState::new();
+
     #[repr(C)]
     struct WsaData {
         data: [u8; 512],
@@ -494,6 +631,7 @@ mod win_vsock {
     #[link(name = "ws2_32")]
     extern "system" {
         fn WSAStartup(w_version_requested: u16, lp_wsa_data: *mut WsaData) -> i32;
+        fn WSACleanup() -> i32;
         fn socket(af: i32, ty: i32, protocol: i32) -> usize;
         fn connect(s: usize, name: *const SockAddrVm, namelen: i32) -> i32;
         fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
@@ -564,15 +702,33 @@ mod win_vsock {
         }
     }
 
-    fn ensure_winsock_init() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let mut wsa = WsaData { data: [0u8; 512] };
-            // SAFETY: Standard Winsock 2.2 process initialization.
-            unsafe {
-                let _ = WSAStartup(0x0202, &mut wsa);
-            }
-        });
+    fn wsa_startup_22() -> i32 {
+        let mut wsa = WsaData { data: [0u8; 512] };
+        // SAFETY: Standard Winsock 2.2 process initialization.
+        unsafe { WSAStartup(0x0202, &mut wsa) }
+    }
+
+    fn wsa_cleanup() -> i32 {
+        // SAFETY: Paired with a prior successful `WSAStartup` guarded by `WINSOCK_STATE`.
+        unsafe { WSACleanup() }
+    }
+
+    #[allow(dead_code)]
+    fn ensure_winsock_init() -> i32 {
+        WINSOCK_STATE.ensure_init(wsa_startup_22)
+    }
+
+    #[allow(dead_code)]
+    fn reinit_winsock() -> i32 {
+        WINSOCK_STATE.reinit(wsa_cleanup, wsa_startup_22)
+    }
+
+    fn resolve_viosock_af() -> i32 {
+        std::env::var("INFINISERVICE_VSOCK_AF")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .or_else(query_viosock_af)
+            .unwrap_or(AF_VSOCK_DEFAULT)
     }
 
     pub struct WinVsockStream {
@@ -581,24 +737,23 @@ mod win_vsock {
 
     impl WinVsockStream {
         pub fn connect(cid: u32, port: u32, read_timeout_ms: u64) -> Result<Self> {
-            ensure_winsock_init();
-            let af = std::env::var("INFINISERVICE_VSOCK_AF")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .or_else(query_viosock_af)
-                .unwrap_or(AF_VSOCK_DEFAULT);
+            let (s, af) = WINSOCK_STATE.open_socket_with_reinit(
+                wsa_startup_22,
+                wsa_cleanup,
+                resolve_viosock_af,
+                |af_candidate| {
+                    // SAFETY: Standard Winsock2 `socket` call after `WSAStartup`.
+                    let sock = unsafe { socket(af_candidate, SOCK_STREAM, 0) };
+                    if sock == INVALID_SOCKET {
+                        Err(unsafe { WSAGetLastError() })
+                    } else {
+                        Ok(sock)
+                    }
+                },
+            )?;
 
-            // SAFETY: Standard Winsock2 `socket` + `connect` over `viosock.sys` `AF_VSOCK`.
+            // SAFETY: `s` is a valid open Winsock2 socket created with `af`.
             unsafe {
-                let s = socket(af, SOCK_STREAM, 0);
-                if s == INVALID_SOCKET {
-                    let code = WSAGetLastError();
-                    return Err(anyhow!(
-                        "Win32 viosock socket(af={}) failed (WSA error {})",
-                        af,
-                        code
-                    ));
-                }
                 let addr = SockAddrVm {
                     svm_family: af as u16,
                     svm_reserved1: 0,
@@ -1318,5 +1473,101 @@ mod tests {
         std::fs::write(&f, "not-hex").unwrap();
         assert_eq!(read_hex_u16(&f), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn winsock_reinit_recovers_from_eafnosupport_and_einval() {
+        use winsock_catalog::{WinsockState, WSAEAFNOSUPPORT, WSAEINVAL};
+
+        for err_code in [WSAEAFNOSUPPORT, WSAEINVAL] {
+            let state = WinsockState::new();
+            let mut startups = 0usize;
+            let mut cleanups = 0usize;
+            let mut af_calls = 0usize;
+            let mut open_calls = 0usize;
+
+            let (sock, af) = state
+                .open_socket_with_reinit(
+                    || {
+                        startups += 1;
+                        0
+                    },
+                    || {
+                        cleanups += 1;
+                        0
+                    },
+                    || {
+                        af_calls += 1;
+                        if af_calls == 1 { 40 } else { 41 }
+                    },
+                    |cand_af| {
+                        open_calls += 1;
+                        if open_calls == 1 {
+                            assert_eq!(cand_af, 40);
+                            Err(err_code)
+                        } else {
+                            assert_eq!(cand_af, 41);
+                            Ok(99usize)
+                        }
+                    },
+                )
+                .expect("should recover after WSACleanup + WSAStartup catalog refresh");
+
+            assert_eq!(sock, 99);
+            assert_eq!(af, 41);
+            assert_eq!(startups, 2, "expected initial startup + refresh startup");
+            assert_eq!(cleanups, 1, "expected WSACleanup before refresh WSAStartup");
+            assert_eq!(open_calls, 2, "expected socket retry after catalog refresh");
+            assert!(state.is_initialized());
+        }
+    }
+
+    #[test]
+    fn winsock_does_not_reinit_on_non_catalog_error_and_propagates_retry_failure() {
+        use winsock_catalog::{WinsockState, WSAEAFNOSUPPORT};
+
+        let state = WinsockState::new();
+        let mut startups = 0usize;
+        let mut cleanups = 0usize;
+
+        // Non-catalog error (e.g. WSAEACCES = 10013) must fail fast without WSACleanup.
+        let err = state
+            .open_socket_with_reinit::<usize, _, _, _, _>(
+                || {
+                    startups += 1;
+                    0
+                },
+                || {
+                    cleanups += 1;
+                    0
+                },
+                || 40,
+                |_| Err(10013),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("10013"));
+        assert_eq!(startups, 1);
+        assert_eq!(cleanups, 0);
+        assert!(state.is_initialized());
+
+        // Subsequent stale-catalog error refreshes once and reports both errors if retry still fails.
+        let err2 = state
+            .open_socket_with_reinit::<usize, _, _, _, _>(
+                || {
+                    startups += 1;
+                    0
+                },
+                || {
+                    cleanups += 1;
+                    0
+                },
+                || 40,
+                |_| Err(WSAEAFNOSUPPORT),
+            )
+            .unwrap_err();
+        assert!(err2.to_string().contains("10047"));
+        assert_eq!(startups, 2);
+        assert_eq!(cleanups, 1);
+        assert!(state.is_initialized());
     }
 }

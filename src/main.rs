@@ -6,7 +6,145 @@ use infiniservice::hyperbus::{
 use infiniservice::{Config, InfiniService};
 use log::{debug, error, info, warn};
 use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const SERVICE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "windows")]
+const WINDOWS_SERVICE_LOG_PATH: &str = r"C:\ProgramData\Infinibay\infiniservice.log";
+
+/// Bounded single-backup rotating file logger used in Windows SCM service mode so
+/// diagnostic warnings (e.g. `WinVsockStream` WSA errors) are never silently swallowed
+/// while disk usage remains strictly capped (<= 2 * `max_bytes`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct BoundedFileLogger {
+    path: PathBuf,
+    max_bytes: u64,
+    level: log::LevelFilter,
+    file: Mutex<Option<File>>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl BoundedFileLogger {
+    fn open(path: PathBuf, max_bytes: u64, level: log::LevelFilter) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(Self {
+            path,
+            max_bytes: max_bytes.max(1024),
+            level,
+            file: Mutex::new(Some(file)),
+        })
+    }
+
+    fn write_line(&self, line: &str) {
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_rotate = guard
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len().saturating_add(line.len() as u64) > self.max_bytes)
+            .unwrap_or(false);
+
+        if needs_rotate {
+            *guard = None;
+            let mut backup_os = self.path.as_os_str().to_os_string();
+            backup_os.push(".1");
+            let backup = PathBuf::from(backup_os);
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&self.path, &backup);
+            *guard = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)
+                .ok();
+        }
+
+        if guard.is_none() {
+            *guard = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+        }
+
+        if let Some(ref mut f) = *guard {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+}
+
+impl log::Log for BoundedFileLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.level
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let line = format!(
+            "[{} {} {}] {}\n",
+            ts,
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        self.write_line(&line);
+    }
+
+    fn flush(&self) {
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut f) = *guard {
+            let _ = f.flush();
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_log_level_filter(raw: Option<&str>) -> log::LevelFilter {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") => log::LevelFilter::Off,
+        Some("error") => log::LevelFilter::Error,
+        Some("warn") => log::LevelFilter::Warn,
+        Some("debug") => log::LevelFilter::Debug,
+        Some("trace") => log::LevelFilter::Trace,
+        _ => log::LevelFilter::Info,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn init_windows_service_logger() {
+    let level = parse_log_level_filter(env::var("RUST_LOG").ok().as_deref());
+    let log_path = env::var("INFINISERVICE_LOG_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(WINDOWS_SERVICE_LOG_PATH));
+
+    match BoundedFileLogger::open(log_path, SERVICE_LOG_MAX_BYTES, level) {
+        Ok(logger) => {
+            if log::set_boxed_logger(Box::new(logger)).is_ok() {
+                log::set_max_level(level);
+            }
+        }
+        Err(_) => {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("info"),
+            )
+            .try_init();
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 use std::ffi::OsString;
@@ -341,10 +479,39 @@ mod tests {
         assert_eq!(cfg.hbus_vsock_port, orig_port);
         assert!(cfg.hbus_shm_path.is_none());
     }
+
+    #[test]
+    fn bounded_file_logger_writes_and_rotates_at_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "infiniservice-log-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let log_path = dir.join("nested").join("infiniservice.log");
+        let logger = BoundedFileLogger::open(log_path.clone(), 1024, log::LevelFilter::Info)
+            .expect("should create nested dir and log file");
+
+        let chunk = format!("{}\n", "A".repeat(400));
+        logger.write_line(&chunk);
+        logger.write_line(&chunk);
+        logger.write_line(&chunk); // pushes past 1024 -> rotates to .1
+
+        let active_meta = std::fs::metadata(&log_path).expect("active log exists");
+        let backup_path = PathBuf::from(format!("{}.1", log_path.display()));
+        let backup_meta = std::fs::metadata(&backup_path).expect("rotated backup exists");
+        assert!(active_meta.len() <= 1024, "active log must remain bounded");
+        assert!(backup_meta.len() > 0, "rotated backup must contain prior logs");
+        assert_eq!(parse_log_level_filter(Some("debug")), log::LevelFilter::Debug);
+        assert_eq!(parse_log_level_filter(None), log::LevelFilter::Info);
+        assert_eq!(SERVICE_LOG_MAX_BYTES, 2 * 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn service_main(_arguments: Vec<OsString>) {
+    init_windows_service_logger();
     if let Err(e) = run_windows_service() {
         error!("Windows service error: {}", e);
     }
@@ -352,6 +519,11 @@ fn service_main(_arguments: Vec<OsString>) {
 
 #[cfg(target_os = "windows")]
 fn run_windows_service() -> Result<()> {
+    init_windows_service_logger();
+    info!(
+        "InfiniService Windows service starting (version {})",
+        env!("CARGO_PKG_VERSION")
+    );
     let mut config = Config::load()?;
     apply_env_overrides(&mut config);
     let mut service = InfiniService::new(config, false);
@@ -360,6 +532,7 @@ fn run_windows_service() -> Result<()> {
     let status_handle = service_control_handler::register(SERVICE_NAME, move |control_event| {
         match control_event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
+                info!("Windows SCM requested InfiniService stop/shutdown");
                 shutdown_handle.store(true, std::sync::atomic::Ordering::SeqCst);
                 ServiceControlHandlerResult::NoError
             }
@@ -380,8 +553,12 @@ fn run_windows_service() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let _ = service.initialize().await;
-        let _ = service.run().await;
+        if let Err(e) = service.initialize().await {
+            error!("InfiniService initialization error in Windows service mode: {}", e);
+        }
+        if let Err(e) = service.run().await {
+            error!("InfiniService run loop exited with error: {}", e);
+        }
     });
 
     status_handle.set_service_status(ServiceStatus {
@@ -393,5 +570,6 @@ fn run_windows_service() -> Result<()> {
         wait_hint: Duration::default(),
         process_id: None,
     })?;
+    info!("InfiniService Windows service stopped cleanly");
     Ok(())
 }

@@ -286,6 +286,8 @@ impl InfiniService {
         let mut rpc_poll_interval = time::interval(Duration::from_millis(5));
         let mut heartbeat_interval =
             time::interval(Duration::from_secs(self.config.keep_alive_interval_secs));
+        let reconnect_sleep = time::sleep(Duration::from_secs(self.backoff_secs));
+        tokio::pin!(reconnect_sleep);
         let mut last_win_rects: Option<(u32, u32, bool, Vec<WindowRect>)> = None;
 
         if self.comm.is_connected() {
@@ -326,6 +328,7 @@ impl InfiniService {
                                 warn!("Failed to send command response (req_id={}): {}", req_id, e);
                                 self.comm.disconnect();
                                 self.connection_state = ConnectionState::Disconnected;
+                                reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                             }
                         }
                         AsyncOutbound::RawFrames(frames) => {
@@ -334,6 +337,7 @@ impl InfiniService {
                                     warn!("Failed to send exec frame: {}", e);
                                     self.comm.disconnect();
                                     self.connection_state = ConnectionState::Disconnected;
+                                    reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                                     break;
                                 }
                             }
@@ -343,6 +347,7 @@ impl InfiniService {
                                 warn!("Failed to send script completion (req_id={}): {}", req_id, e);
                                 self.comm.disconnect();
                                 self.connection_state = ConnectionState::Disconnected;
+                                reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                             }
                         }
                         AsyncOutbound::Error { req_id, channel_id, opcode, msg } => {
@@ -353,6 +358,7 @@ impl InfiniService {
                                 warn!("Failed to publish HyperBus telemetry: {}", e);
                                 self.comm.disconnect();
                                 self.connection_state = ConnectionState::Disconnected;
+                                reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                             }
                         }
                         AsyncOutbound::WindowGeometry { snapshot, force } => {
@@ -364,7 +370,7 @@ impl InfiniService {
                             );
                             if force || last_win_rects.as_ref() != Some(&sig) {
                                 if let Err(e) = self.comm.publish_window_geometry(&snapshot) {
-                                    debug!("Failed to publish HyperBus window geometry: {}", e);
+                                    warn!("Failed to publish HyperBus window geometry: {}", e);
                                 } else {
                                     last_win_rects = Some(sig);
                                 }
@@ -373,11 +379,9 @@ impl InfiniService {
                     }
                 }
 
-                _ = metrics_interval.tick() => {
-                    if self.comm.is_connected() {
-                        // Non-blocking coalesced trigger to dedicated telemetry thread
-                        let _ = telemetry_req_tx.try_send(());
-                    }
+                _ = metrics_interval.tick(), if self.comm.is_connected() => {
+                    // Non-blocking coalesced trigger to dedicated telemetry thread
+                    let _ = telemetry_req_tx.try_send(());
                 }
 
                 _ = window_geo_interval.tick(), if self.comm.is_connected() => {
@@ -409,6 +413,7 @@ impl InfiniService {
                                 warn!("HyperBus RPC recv error ({}); marking disconnected", e);
                                 self.comm.disconnect();
                                 self.connection_state = ConnectionState::Disconnected;
+                                reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                                 break;
                             }
                         }
@@ -420,10 +425,11 @@ impl InfiniService {
                         warn!("HyperBus heartbeat failed ({}); marking disconnected", e);
                         self.comm.disconnect();
                         self.connection_state = ConnectionState::Disconnected;
+                        reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
                     }
                 }
 
-                _ = time::sleep(Duration::from_secs(self.backoff_secs)), if !self.comm.is_connected() => {
+                _ = &mut reconnect_sleep, if !self.comm.is_connected() => {
                     match self.comm.connect() {
                         Ok(mode) => {
                             info!("HyperBus reconnected in mode: {}", mode);
@@ -443,7 +449,8 @@ impl InfiniService {
                         Err(e) => {
                             self.backoff_secs = (self.backoff_secs * 2).min(self.config.max_backoff_secs);
                             self.connection_state = ConnectionState::Retrying(self.backoff_secs);
-                            debug!("HyperBus reconnect failed ({}), retrying in {}s", e, self.backoff_secs);
+                            reconnect_sleep.as_mut().reset(time::Instant::now() + Duration::from_secs(self.backoff_secs));
+                            warn!("HyperBus reconnect failed ({}), retrying in {}s", e, self.backoff_secs);
                         }
                     }
                 }
@@ -1567,5 +1574,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(err_f.header.flags & HBUS_FLAG_ERROR, 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_backoff_not_starved_when_greater_than_collection_interval() {
+        // Regression test for RC-06: previously `metrics_interval.tick()` lacked
+        // `if self.comm.is_connected()`, and `time::sleep(backoff)` was re-created on
+        // every `select!` iteration. Once `backoff_secs > collection_interval` (32s > 30s),
+        // `metrics_interval` cancelled `time::sleep(backoff)` forever so `connect()` never ran.
+        let mut cfg = Config::default();
+        cfg.collection_interval = 1; // 1s metrics tick
+        cfg.min_backoff_secs = 2;    // 2s backoff > collection_interval
+        cfg.max_backoff_secs = 4;
+        cfg.hbus_shm_path = Some(std::path::PathBuf::from("/nonexistent/infinibay/test-shm-starvation"));
+        cfg.hbus_vsock_port = 65500; // unserved port so connect() fails cleanly
+
+        let mut svc = InfiniService::new(cfg, false);
+        let shutdown = svc.shutdown_handle();
+
+        // Let the loop run for 3.2s: if metrics_interval (1s) starved reconnect_sleep (2s),
+        // connection_state would stay Disconnected forever instead of transitioning to Retrying(4).
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            shutdown.store(true, Ordering::SeqCst);
+        });
+
+        let _ = svc.run().await;
+        assert!(
+            matches!(svc.connection_state(), ConnectionState::Retrying(_)),
+            "expected reconnect arm to fire despite backoff > collection_interval, got {:?}",
+            svc.connection_state()
+        );
     }
 }
