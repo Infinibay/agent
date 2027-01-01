@@ -2768,6 +2768,18 @@ Write-Output ("Removed {0} entries from TEMP and Windows\Temp" -f $removed)"#;
         }
     }
 
+    /// Decide whether an inline PowerShell script should be staged into an ACL-hardened
+    /// temporary `.ps1` file and executed via `-File` instead of `-Command`.
+    /// PowerShell's `-Command` rejects top-level `[CmdletBinding()]` / `param(...)` blocks
+    /// and Windows `CreateProcessW` enforces a 32,767-char command-line limit.
+    pub(crate) fn inline_ps_requires_script_file(script: &str) -> bool {
+        if script.len() > 2048 || script.contains('\n') || script.contains('\r') {
+            return true;
+        }
+        let lower = script.to_ascii_lowercase();
+        lower.contains("[cmdletbinding") || lower.contains("param(")
+    }
+
     /// Execute PowerShell script without elevation using direct process execution
     async fn execute_powershell_non_elevated(
         &self,
@@ -2781,6 +2793,26 @@ Write-Output ("Removed {0} entries from TEMP and Windows\Temp" -f $removed)"#;
         let ps_command = self.get_powershell_command()
             .ok_or_else(|| anyhow!("PowerShell is not available on this system. Tried 'pwsh.exe' and 'powershell.exe' but neither was found."))?;
 
+        // Stage multiline, large, or param-bearing inline scripts into a private
+        // ACL-hardened staging directory (same N-05 protection as elevated runs)
+        // so PowerShell runs them cleanly via `-File` without hitting `-Command`
+        // syntax restrictions or the 32 KiB CreateProcessW argv limit.
+        let mut staged_dir: Option<std::path::PathBuf> = None;
+        let staged_script_path = if script_type == "inline" && Self::inline_ps_requires_script_file(script) {
+            let unique_id = uuid::Uuid::new_v4().to_string();
+            let dir = std::env::temp_dir().join(format!("infinibay_ps_{}", unique_id));
+            tokio::fs::create_dir_all(&dir).await
+                .context("Failed to create PowerShell staging directory")?;
+            Self::secure_directory(&dir);
+            let script_path = dir.join("script.ps1");
+            tokio::fs::write(&script_path, script.as_bytes()).await
+                .context("Failed to write staged PowerShell script")?;
+            staged_dir = Some(dir);
+            Some(script_path)
+        } else {
+            None
+        };
+
         // Build the command
         let mut cmd = Command::new(ps_command);
         cmd.args(&["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]);
@@ -2788,6 +2820,8 @@ Write-Output ("Removed {0} entries from TEMP and Windows\Temp" -f $removed)"#;
         // Add script argument based on type
         if script_type == "file" {
             cmd.args(&["-File", script]);
+        } else if let Some(ref script_path) = staged_script_path {
+            cmd.arg("-File").arg(script_path);
         } else {
             cmd.args(&["-Command", script]);
         }
@@ -2810,9 +2844,18 @@ Write-Output ("Removed {0} entries from TEMP and Windows\Temp" -f $removed)"#;
            .stdin(Stdio::null());
 
         // Spawn the child process using tokio
-        let child = tokio::process::Command::from(cmd)
+        let child = match tokio::process::Command::from(cmd)
             .spawn()
-            .with_context(|| format!("Failed to spawn PowerShell process using '{}'", ps_command))?;
+            .with_context(|| format!("Failed to spawn PowerShell process using '{}'", ps_command))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(dir) = staged_dir {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                }
+                return Err(e);
+            }
+        };
 
         // Get the PID before moving child
         let pid = child.id().unwrap_or(0);
@@ -2828,6 +2871,10 @@ Write-Output ("Removed {0} entries from TEMP and Windows\Temp" -f $removed)"#;
 
             Ok::<_, anyhow::Error>((stdout, stderr, exit_code))
         }).await;
+
+        if let Some(dir) = staged_dir {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
 
         match result {
             Ok(Ok((stdout, stderr, exit_code))) => {
@@ -4053,5 +4100,17 @@ linux-image-5.4.0-130-generic
 
         assert!(!unsafe_removals.is_empty(), "Should detect critical package in removal list");
         assert!(unsafe_removals[0].contains("systemd"), "Should catch systemd as unsafe");
+    }
+
+    #[test]
+    fn test_inline_powershell_script_file_staging_predicate() {
+        assert!(!SafeCommandExecutor::inline_ps_requires_script_file("Get-Service"));
+        assert!(SafeCommandExecutor::inline_ps_requires_script_file(
+            "[CmdletBinding()]\nparam([switch]$Stdout)\nWrite-Output '{}'"
+        ));
+        assert!(SafeCommandExecutor::inline_ps_requires_script_file(
+            "param([string]$Out) Write-Output $Out"
+        ));
+        assert!(SafeCommandExecutor::inline_ps_requires_script_file(&"x".repeat(2049)));
     }
 }
